@@ -31,7 +31,9 @@ import type {
   ScreenGetImageDataUrlInput,
   ScreenListCapturesInput,
   SettingsUpdateInput,
+  TaskCancelInput,
   TaskGetInput,
+  TaskRunInput,
   VisionExecuteActionInput,
   VisionListInteractionsInput,
 } from "@shared/types/ipc";
@@ -505,12 +507,104 @@ function toTaskSummary(task: TaskDetail): Task {
     completionCriteria: task.completionCriteria,
     sensitive: task.sensitive,
     status: task.status,
+    lastError: task.lastError,
     conversationId: task.conversationId,
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
     stepCount: task.steps.length,
     pendingApprovalCount: approvalsForTask(task.id).filter((a) => a.status === "PENDING").length,
   };
+}
+
+/**
+ * Preview Mode's simulated task runner — Sprint 6's labeled, clearly
+ * fake stand-in for `backend/services/taskOrchestratorService.ts`.
+ * Walks a task's steps in order with short delays so the Tasks page's
+ * "Start execution" / "Resume" controls have something real (if
+ * fabricated) to show, including a simulated recoverable failure-and-
+ * retry on the demo task's first step and a real pause for any step
+ * that requires approval. Nothing here reaches a real computer.
+ */
+const simulatedTaskLoopsActive = new Set<string>();
+
+async function runSimulatedTaskLoop(taskId: string): Promise<void> {
+  if (simulatedTaskLoopsActive.has(taskId)) return;
+  simulatedTaskLoopsActive.add(taskId);
+  try {
+    const task = tasks.find((t) => t.id === taskId);
+    if (!task) return;
+
+    for (const s of task.steps) {
+      if (task.status === "CANCELLED") return;
+      if (s.status === "COMPLETED" || s.status === "SKIPPED") continue;
+
+      if (s.requiresApproval) {
+        const approval = approvals.find((a) => a.taskStepId === s.id);
+        if (!approval || approval.status === "PENDING") {
+          s.status = "AWAITING_APPROVAL";
+          task.status = "PAUSED";
+          task.updatedAt = nowIso();
+          recordActivity({ type: "INFO", source: "TASK", message: `(Preview) Task "${task.title}" paused: step ${s.order} needs approval.` });
+          return;
+        }
+        if (approval.status === "DENIED") {
+          s.status = "FAILED";
+          s.lastError = "Approval was denied.";
+          task.status = "FAILED";
+          task.lastError = `Step ${s.order} ("${s.description}") was denied approval.`;
+          task.updatedAt = nowIso();
+          recordActivity({ type: "WARNING", source: "TASK", message: `(Preview) Task "${task.title}" stopped: step ${s.order} was denied approval.` });
+          return;
+        }
+      }
+
+      if (!s.actionKind) {
+        s.status = "SKIPPED";
+        continue;
+      }
+
+      s.status = "RUNNING";
+      s.attemptCount += 1;
+      task.updatedAt = nowIso();
+      await delay(900);
+
+      // One labeled, simulated recoverable failure on the demo task's
+      // first step — Sprint 6's Preview Mode stand-in for "handling at
+      // least one recoverable failure," mirroring the real orchestrator's
+      // bounded retry for a LAUNCH_APP-kind step.
+      if (s.order === 1 && s.attemptCount === 1 && task.title.startsWith("Write and save a project update")) {
+        s.status = "PENDING";
+        s.lastError = "(Preview) Simulated transient failure — reassessing the screen and retrying.";
+        task.updatedAt = nowIso();
+        recordActivity({
+          type: "WARNING",
+          source: "TASK",
+          message: `(Preview) Step ${s.order} of "${task.title}" failed (attempt 1/3) — retrying.`,
+        });
+        await delay(600);
+        // `task` is a shared mutable object — a concurrent `tasks.cancel()`
+        // call could have changed `.status` during the delay above, so
+        // re-check via a widened read rather than trusting the narrowed
+        // type TS carries across the `await` from the loop-top check.
+        if ((task.status as string) === "CANCELLED") return;
+        s.status = "RUNNING";
+        s.attemptCount += 1;
+        await delay(700);
+      }
+
+      s.status = "COMPLETED";
+      s.lastError = null;
+      task.updatedAt = nowIso();
+      recordActivity({ type: "INFO", source: "TASK", message: `(Preview) Step ${s.order} of "${task.title}" completed.` });
+    }
+
+    task.status = "COMPLETED";
+    task.lastError = null;
+    task.updatedAt = nowIso();
+    recordActivity({ type: "INFO", source: "TASK", message: `(Preview) Task "${task.title}" completed — all steps finished.` });
+  } finally {
+    simulatedTaskLoopsActive.delete(taskId);
+  }
 }
 
 function toConversationSummary(conversation: ConversationDetail): Conversation {
@@ -649,6 +743,7 @@ function draftTaskFromInstruction(instruction: string): Omit<TaskDetail, "id" | 
     completionCriteria: null,
     sensitive: steps.some((s) => s.requiresApproval),
     status: "PENDING",
+    lastError: null,
     conversationId: null,
     stepCount: steps.length,
     pendingApprovalCount: steps.filter((s) => s.requiresApproval).length,
@@ -659,6 +754,14 @@ function draftTaskFromInstruction(instruction: string): Omit<TaskDetail, "id" | 
       description: s.description,
       requiresApproval: s.requiresApproval,
       status: "PENDING",
+      // Conversationally-drafted preview tasks are descriptive only — no
+      // actionKind is guessed for them, the same "do not invent
+      // unsupported actions" rule the real AI planner follows.
+      actionKind: null,
+      actionParameters: null,
+      expectedOutcome: null,
+      attemptCount: 0,
+      lastError: null,
       createdAt: nowIso(),
       updatedAt: nowIso(),
     })),
@@ -802,6 +905,35 @@ export function createMockNexusBridge(): NexusBridge {
         const found = tasks.find((t) => t.id === input.taskId);
         if (!found) throw new Error(`Task "${input.taskId}" was not found.`);
         return { ...found, approvalRequests: approvalsForTask(found.id) };
+      },
+      async run(input: TaskRunInput) {
+        const task = tasks.find((t) => t.id === input.taskId);
+        if (!task) throw new Error(`Task "${input.taskId}" was not found.`);
+        if (task.status === "COMPLETED" || task.status === "CANCELLED") {
+          throw new Error(`"${task.title}" is already ${task.status.toLowerCase()} and cannot be run again.`);
+        }
+        const wasFreshStart = task.status === "PENDING";
+        task.status = "RUNNING";
+        task.lastError = null;
+        task.updatedAt = nowIso();
+        recordActivity({
+          type: "INFO",
+          source: "TASK",
+          message: `(Preview) Task "${task.title}" ${wasFreshStart ? "started" : "resumed"}.`,
+        });
+        void runSimulatedTaskLoop(task.id);
+        return { ...task, approvalRequests: approvalsForTask(task.id) };
+      },
+      async cancel(input: TaskCancelInput) {
+        const task = tasks.find((t) => t.id === input.taskId);
+        if (!task) throw new Error(`Task "${input.taskId}" was not found.`);
+        if (task.status !== "COMPLETED" && task.status !== "CANCELLED") {
+          task.status = "CANCELLED";
+          task.lastError = null;
+          task.updatedAt = nowIso();
+          recordActivity({ type: "WARNING", source: "TASK", message: `(Preview) Task "${task.title}" was cancelled.` });
+        }
+        return { ...task, approvalRequests: approvalsForTask(task.id) };
       },
     },
     activity: {

@@ -12,9 +12,14 @@ structured step-by-step plan for a human to review, and — through the
 Windows Agent — actually launch approved apps, observe the screen, move the
 mouse/type text, and perform limited sandboxed file operations, every one of
 them validated, permission-checked, and (where required) gated behind an
-explicit human approval. **The AI still never executes anything on its own**:
-every agent action in this release is submitted explicitly through the UI,
-not driven autonomously by the AI — see [Scope](#scope-of-this-release) below.
+explicit human approval. A user can now also explicitly start/resume a
+planned Task and have NEXUS carry out its steps in order, verifying
+important outcomes with the same screen-understanding machinery, pausing
+for approval, and recovering from a bounded number of real failures — see
+[Task Orchestration](#task-orchestration) below. **The AI still never
+executes anything on its own**: every agent action and every task run in
+this release is submitted explicitly through the UI, not driven
+autonomously by the AI — see [Scope](#scope-of-this-release) below.
 
 ## Tech stack
 
@@ -42,8 +47,8 @@ backend/              Node.js backend foundation (runs inside the main process)
   db/migrate.ts         Fallback migration runner for a fresh packaged-app database
   services/            One module per domain (settings, tasks, activity, approvals,
                         system, conversations, agent actions, screen captures,
-                        screen vision, vision-guided interaction) — the only
-                        code that touches Prisma
+                        screen vision, vision-guided interaction, task
+                        orchestration) — the only code that touches Prisma
   ai/                   AI provider communication, kept separate from orchestration:
     types.ts             Provider-agnostic AiProvider interface (chat + describeImage)
     providers/anthropic.ts  The only file that imports the Anthropic SDK
@@ -504,6 +509,73 @@ the identical channel the floating assistant's screen panel polls for its
 compact "last action: … — succeeded/uncertain/failed" line, so both surfaces
 reflect the one orchestrator rather than two independent views of it.
 
+## Task Orchestration
+
+Lets a user turn a planned `Task` into a real, multi-step run — explicitly
+started, never autonomous — by sequencing the EXISTING agent/vision
+machinery instead of adding a second way to reach the Windows Agent.
+
+**Planning.** `backend/ai/schema.ts`'s plan-step schema gained three
+optional fields: `actionKind`, `actionParameters`, `expectedOutcome`. The
+AI may map a step onto one entry of a small, fixed vocabulary
+(`shared/types/taskOrchestration.ts#TASK_STEP_ACTION_CATALOG`:
+`LAUNCH_APP`, `TYPE_TEXT`, `SEND_SHORTCUT`, `SAVE_FILE_AS`, `VISION_CLICK`,
+`VERIFY_SCREEN_CONTAINS`) or omit `actionKind` entirely for a purely
+descriptive step — `validateTaskStepActionParameters()` rejects anything
+outside that catalog (unknown kind, missing required field, unlisted
+parameter) at validation time, the same "do not invent unsupported
+actions" enforcement the rest of the schema already relies on.
+
+**Execution.** `backend/services/taskOrchestratorService.ts#runTask()`
+starts (from `PENDING`) or resumes (from `PAUSED`/`FAILED`) a task and
+returns immediately once it's marked `RUNNING` — a background loop then
+walks its steps in order, re-reading each step fresh from the database so
+an already-`COMPLETED`/`SKIPPED` step is never re-run (no duplicate
+execution on resume or re-entrant calls — covered by a real concurrency
+test, see Verified below). Every step still executes through
+`agentManager.submitAction()` or `visionInteractionService.executeVisionAction()`
+— nothing new talks to the agent. `LAUNCH_APP` additionally confirms the
+process is actually running (`app.isRunning`) before marking itself
+complete; `SAVE_FILE_AS` sends Ctrl+S, types a full path into the filename
+field (the standard Windows trick for navigating a Save dialog without
+clicking through folders), confirms, and then verifies the save really
+happened; `VERIFY_SCREEN_CONTAINS` is the explicit mechanism for a plan's
+"confirm that ___" step — it captures the screen and checks the active
+window title / analyzed description / detected elements for the expected
+text, never a bare "the action was issued."
+
+**Approvals.** A step's own `requiresApproval` flag (set by the AI, or
+forced on every step of a sensitive task exactly as before) is checked
+before the orchestrator ever touches that step — if there's a pending,
+unresolved `ApprovalRequest`, the task pauses (`PAUSED`, step
+`AWAITING_APPROVAL`) and the loop stops; deciding it through the existing
+Approvals queue and re-running the task resumes from exactly that step,
+never from the top. Separately, if the single underlying action behind a
+`LAUNCH_APP`/`TYPE_TEXT`/`SEND_SHORTCUT` step unexpectedly needs approval
+(the same pre-existing `requiresApprovalForInvocation()` gate — e.g. an
+unanticipated communication-app window), the orchestrator tracks that
+exact `AgentAction` id and, on resume, only ever checks what happened to
+it — it never resubmits, so an approval can't be duplicated. A multi-action
+step (`SAVE_FILE_AS`, `VISION_CLICK`) that hits this mid-way is reported as
+a failed attempt instead, rather than attempting a riskier partial resume
+— see Known limitations.
+
+**Failure recovery.** Only action kinds that can never partially/
+destructively repeat (`LAUNCH_APP`, `VERIFY_SCREEN_CONTAINS`) retry
+automatically, up to 3 attempts total, with a best-effort screen
+re-capture before each retry; a failed `TYPE_TEXT`/`SEND_SHORTCUT`/
+`SAVE_FILE_AS`/`VISION_CLICK` is never auto-retried, matching the same
+conservative judgment `visionInteractionService` already applies. Once a
+step is no longer recoverable, the task stops as `FAILED` with the real
+reason recorded on both the step and the task — never silently continuing
+past it, never claiming partial progress is full completion.
+
+**Dashboard.** The Tasks page gained "Start execution" / "Resume" / "Stop"
+controls, live step status (including `AWAITING_APPROVAL`, attempt counts,
+and the last real error), and polls for progress while a task is running —
+reflecting the actual database state the orchestrator is writing, the same
+pattern the floating assistant's existing "working" pill already used.
+
 ## Browser Preview Mode
 
 A development-only mode that makes the full visual experience explorable
@@ -694,6 +766,10 @@ Implemented so far:
   agent action, with an observe→act→verify cycle that only reports success
   when a before/after comparison actually supports it — see the dedicated
   section above
+- Task orchestration: an explicitly started/resumed `Task` executes its
+  planned steps in order through the existing agent/vision machinery,
+  pausing for approval and recovering from a bounded number of real
+  failures — see the dedicated section above
 - Browser Preview Mode — see the dedicated section above
 
 Explicitly **not** implemented yet (by design, for a later phase):
@@ -705,16 +781,20 @@ Explicitly **not** implemented yet (by design, for a later phase):
   backend remains the sole authorization boundary
 - File deletion or bulk file modification (the agent can only list, read
   metadata, create folders, and create/overwrite-with-approval files)
-- Autonomous *task* execution — a `Task`'s steps are still "planned, not
-  started"; only the separate, explicit Agent-page quick actions and
-  vision-guided interactions actually run
-- Continuous or scheduled screen capture/observation of any kind, and any
-  multi-step vision-guided sequence that keeps going on its own after one
-  of its steps needed human approval — approving a step never auto-resumes
-  further steps; re-running the interaction is a separate, explicit action
+- Autonomous *task* execution — a `Task` only ever runs because a human
+  explicitly clicked "Start execution"/"Resume"; nothing starts a task on
+  its own, and a single-action vision interaction run outside a task still
+  never auto-resumes after needing approval (re-running it is a separate,
+  explicit action)
+- Continuous or scheduled screen capture/observation of any kind
 - Individual-element Windows UI Automation detection (today's one
   accessibility-sourced element is still just the whole-window region;
   specific buttons/fields are AI-estimated, always labeled as such)
+- Mid-way resumption of a multi-action orchestrated step (`SAVE_FILE_AS`,
+  `VISION_CLICK`) that unexpectedly needs approval partway through — it is
+  reported as a failed attempt and retried from the start on the next run,
+  rather than resumed from its exact sub-action (see Task Orchestration's
+  Known limitations)
 
 The dashboard reflects this honestly: when running against the real backend
 (`npm run dev` / `npm start`), Memory still shows a real, currently-empty
@@ -792,3 +872,56 @@ the real Electron bridge — see **Browser Preview Mode** above.
   uses, so it inherits that feature's own untested-against-a-live-API
   limitation above — it was verified via `tsc` and the Preview Mode mock,
   not a real Anthropic call.
+
+## Known limitations (Task Orchestration)
+
+- **Not tested on Windows.** This sprint's orchestrator was verified with a
+  real (not mocked) Electron process, a real agent child process, and real
+  nut-js input — but on **Linux**, via Xvfb + fluxbox + a real xterm window,
+  the same substitution every prior sprint's Windows Agent testing has used.
+  It genuinely exercises `taskOrchestratorService`'s own logic (sequencing,
+  state persistence, retry, approval pause/resume, re-entrancy) end-to-end,
+  but `app.launch`/`app.isRunning`/`SAVE_FILE_AS`'s Save-dialog keystrokes
+  target Windows-specific executables and dialog behavior that cannot be
+  genuinely exercised without a real Windows 10/11 machine, which was not
+  available in this environment. **No claim is made that this was validated
+  on Windows** — see the completion report for exactly what was and wasn't
+  tested.
+- Discovered as a side effect of this sprint's real-agent test harness: the
+  full Electron main process CAN run headlessly in this sandbox (via Xvfb,
+  `--no-sandbox --disable-gpu`, and installing the system GTK/NSS libraries
+  Electron's binary needs) — superseding Sprint 5's note that the full
+  runtime "can't start" here. That harness script was deleted after use
+  (this repo has no installed test runner), but the same approach is
+  available to any future sprint that needs a genuinely real, full-stack test.
+- `VISION_CLICK` and `SAVE_FILE_AS` are multi-action steps. If the single
+  underlying action behind a `LAUNCH_APP`/`TYPE_TEXT`/`SEND_SHORTCUT` step
+  unexpectedly needs approval, the orchestrator pauses and resumes cleanly;
+  for `VISION_CLICK`/`SAVE_FILE_AS` the same situation is reported as a
+  failed attempt instead (see Task Orchestration above) — a deliberate,
+  documented simplification, not a silent gap, but it does mean those two
+  kinds don't get the same clean pause/resume the simpler kinds do.
+- `expectedOutcome` is descriptive/UI-facing, not itself a verification
+  mechanism — free-text natural language is too unreliable to pattern-match
+  against a screenshot without risking false failures. The actual, reliable
+  verification mechanism is the explicit `VERIFY_SCREEN_CONTAINS` action
+  kind (exact substring matching against the window title / analyzed
+  description / detected elements), which the system prompt instructs the
+  planner to use for any outcome that genuinely needs confirming.
+- `TYPE_TEXT`/`SEND_SHORTCUT` steps are marked complete once the real agent
+  confirms the keystrokes executed without error — the same signal the
+  pre-existing Agent page already treats as "it happened" for any other
+  action — not an independent on-screen confirmation that the text landed
+  where intended. Only `LAUNCH_APP` (via `app.isRunning`),
+  `SAVE_FILE_AS`, and `VERIFY_SCREEN_CONTAINS` perform an independent
+  screen-based check before completing.
+- `cancelTask()` stops the orchestrator's own loop safely (immediately if
+  idle, at the next between-steps checkpoint if running) but does not
+  reach into a separate, still-pending `ApprovalRequest`/`AgentAction` a
+  paused step was waiting on — approvals are resolved independently of any
+  task's lifecycle, the same pre-existing, by-design property the Agent
+  page's own approvals already have (an approval was never scoped to "while
+  its originating task is still active"). Cancelling a paused task is a
+  safe way to stop the orchestrator from proceeding further; it is not a
+  way to retract a specific pending approval — deny that separately, from
+  the Approvals queue, if that's the intent.

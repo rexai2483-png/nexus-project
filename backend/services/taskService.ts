@@ -14,6 +14,7 @@ interface TaskRow {
   completionCriteria: string | null;
   sensitive: boolean;
   status: string;
+  lastError: string | null;
   conversationId: string | null;
   createdAt: Date;
   updatedAt: Date;
@@ -39,6 +40,7 @@ function toTaskDto(row: TaskRow): Task {
     completionCriteria: row.completionCriteria,
     sensitive: row.sensitive,
     status: row.status as TaskStatus,
+    lastError: row.lastError,
     conversationId: row.conversationId,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
@@ -47,16 +49,23 @@ function toTaskDto(row: TaskRow): Task {
   };
 }
 
-function toTaskStepDto(row: {
+interface TaskStepRow {
   id: string;
   taskId: string;
   order: number;
   description: string;
   requiresApproval: boolean;
   status: string;
+  actionKind: string | null;
+  actionParameters: unknown;
+  expectedOutcome: string | null;
+  attemptCount: number;
+  lastError: string | null;
   createdAt: Date;
   updatedAt: Date;
-}): TaskStep {
+}
+
+function toTaskStepDto(row: TaskStepRow): TaskStep {
   return {
     id: row.id,
     taskId: row.taskId,
@@ -64,6 +73,11 @@ function toTaskStepDto(row: {
     description: row.description,
     requiresApproval: row.requiresApproval,
     status: row.status as TaskStepStatus,
+    actionKind: row.actionKind,
+    actionParameters: (row.actionParameters as Record<string, unknown> | null) ?? null,
+    expectedOutcome: row.expectedOutcome,
+    attemptCount: row.attemptCount,
+    lastError: row.lastError,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };
@@ -157,6 +171,9 @@ export async function createTaskFromPlan(params: {
         // trust boundary for this safety gate.
         requiresApproval: sensitive ? true : step.requiresApproval,
         status: "PENDING",
+        actionKind: step.actionKind,
+        actionParameters: step.actionParameters ?? undefined,
+        expectedOutcome: step.expectedOutcome,
       })),
     });
 

@@ -39,6 +39,8 @@ export const IpcChannels = {
   SettingsUpdate: "settings:update",
   TasksList: "tasks:list",
   TasksGet: "tasks:get",
+  TasksRun: "tasks:run",
+  TasksCancel: "tasks:cancel",
   ActivityList: "activity:list",
   ApprovalsListPending: "approvals:listPending",
   ApprovalsDecide: "approvals:decide",
@@ -85,6 +87,14 @@ export interface ActivityListInput {
 }
 
 export interface TaskGetInput {
+  taskId: string;
+}
+
+export interface TaskRunInput {
+  taskId: string;
+}
+
+export interface TaskCancelInput {
   taskId: string;
 }
 
@@ -154,6 +164,8 @@ export interface IpcRequestMap {
   [IpcChannels.SettingsUpdate]: SettingsUpdateInput;
   [IpcChannels.TasksList]: void;
   [IpcChannels.TasksGet]: TaskGetInput;
+  [IpcChannels.TasksRun]: TaskRunInput;
+  [IpcChannels.TasksCancel]: TaskCancelInput;
   [IpcChannels.ActivityList]: ActivityListInput | void;
   [IpcChannels.ApprovalsListPending]: void;
   [IpcChannels.ApprovalsDecide]: ApprovalsDecideInput;
@@ -187,6 +199,8 @@ export interface IpcResponseMap {
   [IpcChannels.SettingsUpdate]: UserSettings;
   [IpcChannels.TasksList]: Task[];
   [IpcChannels.TasksGet]: TaskDetail;
+  [IpcChannels.TasksRun]: TaskDetail;
+  [IpcChannels.TasksCancel]: TaskDetail;
   [IpcChannels.ActivityList]: SystemEvent[];
   [IpcChannels.ApprovalsListPending]: ApprovalRequest[];
   [IpcChannels.ApprovalsDecide]: ApprovalRequest;
@@ -229,6 +243,10 @@ export interface NexusBridge {
   tasks: {
     list: () => Promise<Task[]>;
     get: (input: TaskGetInput) => Promise<TaskDetail>;
+    /** Starts a PENDING task, or resumes a PAUSED/FAILED one. Returns immediately once the task is marked RUNNING — poll `get` for live progress. */
+    run: (input: TaskRunInput) => Promise<TaskDetail>;
+    /** Stops a task safely — gracefully between steps if it's running, immediately if it's idle. */
+    cancel: (input: TaskCancelInput) => Promise<TaskDetail>;
   };
   activity: {
     list: (input?: ActivityListInput) => Promise<SystemEvent[]>;

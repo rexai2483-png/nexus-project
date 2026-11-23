@@ -23,6 +23,7 @@ export type TaskStatus =
 export type TaskStepStatus =
   | "PENDING"
   | "RUNNING"
+  | "AWAITING_APPROVAL"
   | "COMPLETED"
   | "FAILED"
   | "SKIPPED";
@@ -112,6 +113,8 @@ export interface Task {
   /** True when the AI (or a server-side safety override) flagged this as sensitive. */
   sensitive: boolean;
   status: TaskStatus;
+  /** Why the task last stopped running, set only once NEXUS determined the run actually failed. */
+  lastError: string | null;
   conversationId: string | null;
   createdAt: string;
   updatedAt: string;
@@ -126,6 +129,13 @@ export interface TaskStep {
   description: string;
   requiresApproval: boolean;
   status: TaskStepStatus;
+  /** A supported, executable action kind (see shared/types/taskOrchestration.ts), or null for a purely descriptive step. */
+  actionKind: string | null;
+  actionParameters: Record<string, unknown> | null;
+  /** What should be true/visible on screen if this step actually succeeded. */
+  expectedOutcome: string | null;
+  attemptCount: number;
+  lastError: string | null;
   createdAt: string;
   updatedAt: string;
 }

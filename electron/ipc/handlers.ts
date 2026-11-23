@@ -12,6 +12,7 @@ import {
   screenCaptureService,
   screenVisionService,
   visionInteractionService,
+  taskOrchestratorService,
   getAiStatus,
 } from "../../backend";
 
@@ -49,6 +50,13 @@ export function registerIpcHandlers(): void {
     if (!task) throw new Error(`Task "${input.taskId}" was not found.`);
     return task;
   });
+
+  ipcMain.handle(IpcChannels.TasksRun, (_event, input) =>
+    taskOrchestratorService.runTask(input.taskId),
+  );
+  ipcMain.handle(IpcChannels.TasksCancel, (_event, input) =>
+    taskOrchestratorService.cancelTask(input.taskId),
+  );
 
   ipcMain.handle(IpcChannels.ActivityList, (_event, input) =>
     activityService.listActivity(input ?? undefined),

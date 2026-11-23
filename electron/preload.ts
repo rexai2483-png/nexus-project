@@ -17,7 +17,9 @@ import type {
   ScreenListCapturesInput,
   SettingsUpdateInput,
   SystemSetAlwaysOnTopInput,
+  TaskCancelInput,
   TaskGetInput,
+  TaskRunInput,
   VisionExecuteActionInput,
   VisionListInteractionsInput,
 } from "../shared/types/ipc";
@@ -48,6 +50,8 @@ const Channels = {
   SettingsUpdate: "settings:update",
   TasksList: "tasks:list",
   TasksGet: "tasks:get",
+  TasksRun: "tasks:run",
+  TasksCancel: "tasks:cancel",
   ActivityList: "activity:list",
   ApprovalsListPending: "approvals:listPending",
   ApprovalsDecide: "approvals:decide",
@@ -87,6 +91,8 @@ const nexusBridge: NexusBridge = {
   tasks: {
     list: () => ipcRenderer.invoke(Channels.TasksList),
     get: (input: TaskGetInput) => ipcRenderer.invoke(Channels.TasksGet, input),
+    run: (input: TaskRunInput) => ipcRenderer.invoke(Channels.TasksRun, input),
+    cancel: (input: TaskCancelInput) => ipcRenderer.invoke(Channels.TasksCancel, input),
   },
   activity: {
     list: (input?: ActivityListInput) =>

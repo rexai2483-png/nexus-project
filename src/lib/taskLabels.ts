@@ -3,9 +3,10 @@ import type { TaskStatus, TaskStepStatus } from "@shared/types/models";
 /**
  * Human-facing labels for task/step status.
  *
- * NEXUS cannot execute anything yet, so in practice every task you see
- * is PENDING — but the label says "Planned — not started" rather than a
- * bare "Pending" so the UI never reads as if something ran.
+ * A task is only ever run when the user explicitly starts or resumes
+ * it — nothing here executes on its own just because a plan was
+ * proposed, so "Planned — not started" still accurately describes a
+ * fresh PENDING task.
  */
 export const TASK_STATUS_LABEL: Record<TaskStatus, string> = {
   PENDING: "Planned — not started",
@@ -19,6 +20,7 @@ export const TASK_STATUS_LABEL: Record<TaskStatus, string> = {
 export const TASK_STEP_STATUS_LABEL: Record<TaskStepStatus, string> = {
   PENDING: "Not started",
   RUNNING: "Running",
+  AWAITING_APPROVAL: "Awaiting approval",
   COMPLETED: "Completed",
   FAILED: "Failed",
   SKIPPED: "Skipped",

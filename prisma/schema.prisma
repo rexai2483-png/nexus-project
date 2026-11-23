@@ -86,8 +86,11 @@ model Task {
   /// requires approval, regardless of what the AI proposed.
   sensitive      Boolean      @default(false)
   /// "PENDING" | "RUNNING" | "PAUSED" | "COMPLETED" | "FAILED" | "CANCELLED"
-  /// This sprint only ever produces "PENDING" (planned, not started) tasks.
   status         String       @default("PENDING")
+  /// Human-readable reason the task last stopped running (set on FAILED,
+  /// cleared on a fresh successful run). Never set merely because a step
+  /// was issued — only once NEXUS has determined the run actually failed.
+  lastError      String?
   conversationId String?
   conversation   Conversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull)
   agentSessionId String?
@@ -112,11 +115,33 @@ model TaskStep {
   task        Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
   order       Int
   description String
-  /// Whether this step must be explicitly approved before NEXUS may act on
-  /// it in a future execution phase. Nothing executes in this sprint.
+  /// Whether this step must be explicitly approved before NEXUS may
+  /// execute it. Set by the AI planner, or forced true on every step of
+  /// a sensitive task regardless of what the AI proposed.
   requiresApproval Boolean @default(false)
-  /// "PENDING" | "RUNNING" | "COMPLETED" | "FAILED" | "SKIPPED"
+  /// "PENDING" | "RUNNING" | "AWAITING_APPROVAL" | "COMPLETED" | "FAILED" | "SKIPPED"
   status      String   @default("PENDING")
+  /// One of shared/types/taskOrchestration.ts's TaskStepActionKind, or
+  /// null for a purely descriptive step the planner could not map to a
+  /// supported, executable action (it is marked SKIPPED, never invented).
+  actionKind       String?
+  /// Parameters for `actionKind`, validated against the fixed catalog in
+  /// shared/types/taskOrchestration.ts before this step may ever run.
+  actionParameters Json?
+  /// What should be true/visible on screen if this step actually
+  /// succeeded. Used to verify important steps — never just assumed from
+  /// an action having been issued.
+  expectedOutcome  String?
+  /// How many times NEXUS has attempted this step. Bounds automatic retry.
+  attemptCount     Int      @default(0)
+  /// The most recent failure reason, if any. Cleared once the step
+  /// completes.
+  lastError        String?
+  /// The id of the one underlying AgentAction this step is currently
+  /// blocked on (e.g. awaiting approval, or still running) — set so a
+  /// resumed run can check what actually happened instead of
+  /// resubmitting and risking a duplicate side effect.
+  pendingAgentActionId String?
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 

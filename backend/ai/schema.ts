@@ -1,4 +1,11 @@
 import { AiInvalidResponseError } from "./errors";
+import {
+  TASK_STEP_ACTION_CATALOG,
+  TASK_STEP_ACTION_KINDS,
+  TaskStepActionValidationError,
+  validateTaskStepActionParameters,
+  type TaskStepActionKind,
+} from "../../shared/types/taskOrchestration";
 import type { AiResponseSchema } from "./types";
 
 /**
@@ -57,6 +64,27 @@ export const RESPOND_SCHEMA: AiResponseSchema = {
                   type: "boolean",
                   description: "True if this specific step should require explicit user approval before NEXUS may ever act on it.",
                 },
+                actionKind: {
+                  type: "string",
+                  enum: TASK_STEP_ACTION_KINDS,
+                  description:
+                    "Omit entirely if this step has no supported, directly executable action (a purely " +
+                    "descriptive/informational step) — never invent a kind outside this fixed list. " +
+                    Object.values(TASK_STEP_ACTION_CATALOG)
+                      .map((def) => `${def.kind}: ${def.description} Parameters: ${def.params.map((p) => `${p.name}${p.required ? "" : "?"}`).join(", ") || "(none)"}.`)
+                      .join(" "),
+                },
+                actionParameters: {
+                  type: "object",
+                  description: "Parameters for `actionKind`, matching exactly the fields that kind declares. Omit if actionKind is omitted.",
+                },
+                expectedOutcome: {
+                  type: "string",
+                  description:
+                    "What should be true/visible on screen if this step actually succeeded — required for any " +
+                    "important/consequential step so it can be verified rather than assumed. Omit only for a " +
+                    "trivial step with nothing meaningful to verify.",
+                },
               },
               required: ["description", "requiresApproval"],
             },
@@ -88,6 +116,10 @@ export type StructuredIntent = "CONVERSATION" | "TASK" | "CLARIFICATION" | "SENS
 export interface StructuredPlanStep {
   description: string;
   requiresApproval: boolean;
+  /** One of shared/types/taskOrchestration.ts's TaskStepActionKind, or null for a purely descriptive step. */
+  actionKind: TaskStepActionKind | null;
+  actionParameters: Record<string, string> | null;
+  expectedOutcome: string | null;
 }
 
 export interface StructuredPlan {
@@ -137,9 +169,34 @@ function validatePlan(value: unknown): StructuredPlan {
       throw new AiInvalidResponseError(`AI response field "plan.steps[${index}]" must be an object.`);
     }
     const s = step as Record<string, unknown>;
+
+    let actionKind: TaskStepActionKind | null = null;
+    let actionParameters: Record<string, string> | null = null;
+    if (s.actionKind !== undefined && s.actionKind !== null) {
+      if (typeof s.actionKind !== "string") {
+        throw new AiInvalidResponseError(`AI response field "plan.steps[${index}].actionKind" must be a string.`);
+      }
+      const rawParameters =
+        typeof s.actionParameters === "object" && s.actionParameters !== null
+          ? (s.actionParameters as Record<string, unknown>)
+          : {};
+      try {
+        actionParameters = validateTaskStepActionParameters(s.actionKind, rawParameters);
+        actionKind = s.actionKind as TaskStepActionKind;
+      } catch (err) {
+        if (err instanceof TaskStepActionValidationError) {
+          throw new AiInvalidResponseError(`AI response field "plan.steps[${index}]": ${err.message}`);
+        }
+        throw err;
+      }
+    }
+
     return {
       description: requireString(s.description, `plan.steps[${index}].description`),
       requiresApproval: typeof s.requiresApproval === "boolean" ? s.requiresApproval : false,
+      actionKind,
+      actionParameters,
+      expectedOutcome: typeof s.expectedOutcome === "string" && s.expectedOutcome.trim() ? s.expectedOutcome : null,
     };
   });
 
