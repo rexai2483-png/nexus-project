@@ -8,7 +8,7 @@ import * as visionInteractionService from "./visionInteractionService";
 import * as taskService from "./taskService";
 import { AGENT_ACTION_CATALOG, type AgentActionType } from "../../shared/types/agentActions";
 import type { TaskStepActionKind } from "../../shared/types/taskOrchestration";
-import type { AgentAction, TaskDetail, TaskStatus } from "../../shared/types/models";
+import type { AgentAction, ApprovalRequest, TaskDetail, TaskStatus } from "../../shared/types/models";
 import type { ScreenCapture } from "../../shared/types/screenVision";
 import type { VisionTarget } from "../../shared/types/visionActions";
 
@@ -577,4 +577,38 @@ export async function cancelTask(taskId: string): Promise<TaskDetail> {
   const updated = await taskService.getTask(taskId);
   if (!updated) throw new Error("Task vanished while cancelling.");
   return updated;
+}
+
+/**
+ * Decides one approval request AND, if it was blocking a task step
+ * (`taskStepId` set — see the AWAITING_APPROVAL handling in
+ * `executeTaskLoop` above), immediately resumes that task's execution
+ * loop in the background. This is the only entry point the IPC layer
+ * uses for `approvals:decide` — deciding an approval used to leave a
+ * paused task sitting in the database until something else happened to
+ * call `runTask()` again (a user noticing and clicking "Resume" on the
+ * Tasks page). That's a real gap for both outcomes: an APPROVED
+ * decision wouldn't actually execute until someone resumed, and a
+ * DENIED decision wouldn't even get recorded as the step's failure
+ * until then either — the task just looked permanently "Paused" with no
+ * indication anything had been decided. Resuming here, right after the
+ * decision, is the same `runTask()` any dashboard "Resume" click
+ * already uses — no second execution path.
+ */
+export async function resumeAfterApprovalDecision(
+  approvalRequestId: string,
+  decision: "APPROVED" | "DENIED",
+): Promise<ApprovalRequest> {
+  const resolved = await agentManager.decideApproval(approvalRequestId, decision);
+  if (resolved.taskStepId) {
+    const step = await prisma.taskStep.findUnique({ where: { id: resolved.taskStepId }, select: { taskId: true } });
+    if (step) {
+      // Fire-and-forget, same as every other `runTask()` call — the
+      // caller (the approvals:decide IPC handler) gets the resolved
+      // approval back immediately; the task's own polling picks up
+      // progress as it happens.
+      void runTask(step.taskId).catch(() => undefined);
+    }
+  }
+  return resolved;
 }

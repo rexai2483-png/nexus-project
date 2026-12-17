@@ -88,7 +88,8 @@ export function TaskDetailView({ task, onRun, onCancel, actionPending, actionErr
       {task.status === "PAUSED" ? (
         <div className="mt-4 rounded-md border border-nexus-warning/40 bg-nexus-warning/10 p-3">
           <p className="text-sm text-nexus-text-muted">
-            Paused — waiting on an approval decision before it can continue. Decide the pending approval, then resume.
+            Paused — waiting on an approval decision on the Agent page before it can continue. NEXUS automatically
+            continues from here as soon as that approval is decided; use &ldquo;Resume&rdquo; below only if it doesn&rsquo;t.
           </p>
         </div>
       ) : null}

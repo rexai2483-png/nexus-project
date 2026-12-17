@@ -85,7 +85,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(IpcChannels.AiGetStatus, () => getAiStatus());
 
   ipcMain.handle(IpcChannels.ApprovalsDecide, (_event, input) =>
-    agentManager.decideApproval(input.approvalRequestId, input.decision),
+    taskOrchestratorService.resumeAfterApprovalDecision(input.approvalRequestId, input.decision),
   );
 
   ipcMain.handle(IpcChannels.AgentGetStatus, () => agentManager.getAgentStatus());

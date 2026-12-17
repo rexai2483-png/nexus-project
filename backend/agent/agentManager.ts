@@ -590,6 +590,18 @@ export async function decideApproval(
       const rejected = await agentActionService.getAgentAction(resolved.agentActionId);
       if (rejected) emitSettled(resolved.agentActionId, rejected);
     } else {
+      // Mark RUNNING *before* dispatch, synchronously with this decision —
+      // not when the agent's own "action.started" ack arrives a moment
+      // later. Dispatch is a fire-and-forget write to the socket; the ack
+      // is a separate round trip to a separate OS process. Without this,
+      // a caller that resumes a paused task immediately after approving
+      // (taskOrchestratorService.resolvePendingAgentAction, or a quick
+      // double-click of Approve-then-Resume on the dashboard) reads the
+      // action's status in that gap and still sees AWAITING_APPROVAL,
+      // reads that as "still waiting on a human", and re-pauses the task
+      // for no reason — the user has to notice and resume a second time
+      // even though nothing is actually pending anymore.
+      await agentActionService.markActionRunning(resolved.agentActionId);
       dispatchToAgent(resolved.agentActionId, pending.actionType, pending.parameters);
       // Dispatched — the real outcome arrives later via handleActionResult,
       // which emits settlement itself once it does.
