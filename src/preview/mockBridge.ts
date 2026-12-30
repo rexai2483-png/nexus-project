@@ -4,6 +4,7 @@ import {
   type AgentActionType,
 } from "@shared/types/agentActions";
 import { APPROVED_APPLICATIONS } from "@shared/types/agentApprovedApps";
+import { summarizeTaskSteps } from "@shared/types/taskOrchestration";
 import { compareScreenCaptures, type DetectedUiElement, type ScreenCapture } from "@shared/types/screenVision";
 import {
   actionKindExpectsVisibleChange,
@@ -508,6 +509,11 @@ function toTaskSummary(task: TaskDetail): Task {
     sensitive: task.sensitive,
     status: task.status,
     lastError: task.lastError,
+    assumptions: task.assumptions,
+    replanCount: task.replanCount,
+    maxReplans: task.maxReplans,
+    completionSummary: task.completionSummary,
+    fullyVerified: task.fullyVerified,
     conversationId: task.conversationId,
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
@@ -598,8 +604,11 @@ async function runSimulatedTaskLoop(taskId: string): Promise<void> {
       recordActivity({ type: "INFO", source: "TASK", message: `(Preview) Step ${s.order} of "${task.title}" completed.` });
     }
 
+    const { completionSummary, fullyVerified } = summarizeTaskSteps(task.steps, task.replanCount);
     task.status = "COMPLETED";
     task.lastError = null;
+    task.completionSummary = completionSummary;
+    task.fullyVerified = fullyVerified;
     task.updatedAt = nowIso();
     recordActivity({ type: "INFO", source: "TASK", message: `(Preview) Task "${task.title}" completed — all steps finished.` });
   } finally {
@@ -744,6 +753,13 @@ function draftTaskFromInstruction(instruction: string): Omit<TaskDetail, "id" | 
     sensitive: steps.some((s) => s.requiresApproval),
     status: "PENDING",
     lastError: null,
+    assumptions: [
+      "This Preview Mode draft was built from simple keyword matching, not a real AI planner — it has not inferred any actual project details.",
+    ],
+    replanCount: 0,
+    maxReplans: 2,
+    completionSummary: null,
+    fullyVerified: false,
     conversationId: null,
     stepCount: steps.length,
     pendingApprovalCount: steps.filter((s) => s.requiresApproval).length,
@@ -762,10 +778,15 @@ function draftTaskFromInstruction(instruction: string): Omit<TaskDetail, "id" | 
       expectedOutcome: null,
       attemptCount: 0,
       lastError: null,
+      alternativeActionKind: null,
+      alternativeActionParameters: null,
+      isReplanned: false,
+      observation: null,
       createdAt: nowIso(),
       updatedAt: nowIso(),
     })),
     approvalRequests: [],
+    replans: [],
   };
 }
 

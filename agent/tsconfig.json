@@ -15,5 +15,6 @@
     "rootDir": "..",
     "types": ["node"]
   },
-  "include": ["../agent/**/*.ts", "../shared/**/*.ts"]
+  "include": ["../agent/**/*.ts", "../shared/**/*.ts"],
+  "exclude": ["../**/*.test.ts", "../**/__mocks__/**", "../test/**"]
 }

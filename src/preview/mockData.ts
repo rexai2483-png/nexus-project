@@ -60,6 +60,11 @@ export function createSeedTasks(): TaskDetail[] {
       sensitive: false,
       status: "PENDING",
       lastError: null,
+      assumptions: ["No specific project details were given, so a short generic placeholder update will be written instead of fabricated details."],
+      replanCount: 0,
+      maxReplans: 2,
+      completionSummary: null,
+      fullyVerified: false,
       conversationId: null,
       createdAt: minutesAgo(2),
       updatedAt: minutesAgo(2),
@@ -94,6 +99,11 @@ export function createSeedTasks(): TaskDetail[] {
       sensitive: false,
       status: "RUNNING",
       lastError: null,
+      assumptions: [],
+      replanCount: 0,
+      maxReplans: 2,
+      completionSummary: null,
+      fullyVerified: false,
       conversationId: null,
       createdAt: hoursAgo(3),
       updatedAt: minutesAgo(6),
@@ -119,6 +129,11 @@ export function createSeedTasks(): TaskDetail[] {
       sensitive: true,
       status: "PENDING",
       lastError: null,
+      assumptions: [],
+      replanCount: 0,
+      maxReplans: 2,
+      completionSummary: null,
+      fullyVerified: false,
       conversationId: null,
       createdAt: hoursAgo(20),
       updatedAt: hoursAgo(20),
@@ -143,6 +158,12 @@ export function createSeedTasks(): TaskDetail[] {
       sensitive: false,
       status: "COMPLETED",
       lastError: null,
+      assumptions: ["Used generic placeholder welcome text since none was specified."],
+      replanCount: 0,
+      maxReplans: 2,
+      completionSummary:
+        "2 of 2 step(s) completed. NEXUS independently verified the requested outcome (a file or on-screen check actually passed).",
+      fullyVerified: true,
       conversationId: null,
       createdAt: daysAgo(1),
       updatedAt: hoursAgo(22),
@@ -166,12 +187,30 @@ export function createSeedTasks(): TaskDetail[] {
       sensitive: false,
       status: "FAILED",
       lastError: "Capturing the screen failed: permission denied by the OS.",
+      assumptions: [],
+      replanCount: 1,
+      maxReplans: 2,
+      completionSummary:
+        "0 of 1 step(s) completed. 1 step(s) failed. The plan was automatically revised 1 time(s) during execution. NEXUS could not independently verify the requested outcome — do not treat this as confirmed.",
+      fullyVerified: false,
       conversationId: null,
       createdAt: daysAgo(2),
       updatedAt: daysAgo(2),
       stepCount: 1,
       pendingApprovalCount: 0,
       steps: [step(1, "Capture the screen.", false, "FAILED", { actionKind: "VERIFY_SCREEN_CONTAINS", attemptCount: 3, lastError: "Permission denied by the OS." })],
+      replans: [
+        {
+          id: nextPreviewId("replan"),
+          taskId: "",
+          atStepOrder: 1,
+          reason: "Capturing the screen failed with a permission error.",
+          previousSteps: ["Capture the screen."],
+          newSteps: [],
+          accepted: false,
+          createdAt: daysAgo(2),
+        },
+      ],
       approvalRequests: [],
     },
     {
@@ -186,6 +225,11 @@ export function createSeedTasks(): TaskDetail[] {
       sensitive: false,
       status: "CANCELLED",
       lastError: null,
+      assumptions: [],
+      replanCount: 0,
+      maxReplans: 2,
+      completionSummary: "Cancelled by the user after completing 0 of 1 step(s).",
+      fullyVerified: false,
       conversationId: null,
       createdAt: daysAgo(3),
       updatedAt: daysAgo(3),
@@ -199,6 +243,9 @@ export function createSeedTasks(): TaskDetail[] {
   for (const task of tasks) {
     for (const taskStep of task.steps) {
       taskStep.taskId = task.id;
+    }
+    for (const replan of task.replans ?? []) {
+      replan.taskId = task.id;
     }
   }
   return tasks;
@@ -222,6 +269,12 @@ export function createSeedTasks(): TaskDetail[] {
       expectedOutcome: overrides?.expectedOutcome ?? null,
       attemptCount: overrides?.attemptCount ?? (status === "PENDING" ? 0 : 1),
       lastError: overrides?.lastError ?? null,
+      // Sprint 8 fields — Preview Mode's sample tasks never trigger
+      // adaptive recovery, so these stay at their inert defaults.
+      alternativeActionKind: null,
+      alternativeActionParameters: null,
+      isReplanned: false,
+      observation: null,
       createdAt: daysAgo(1),
       updatedAt: hoursAgo(1),
     };

@@ -91,6 +91,30 @@ model Task {
   /// cleared on a fresh successful run). Never set merely because a step
   /// was issued — only once NEXUS has determined the run actually failed.
   lastError      String?
+  /// Sprint 8: things the AI assumed/filled in while planning rather than
+  /// being told explicitly by the user — shown separately on the
+  /// dashboard so an assumption is never presented as an instruction.
+  /// JSON array of strings; empty when the plan needed no assumptions.
+  assumptions Json?
+  /// Sprint 8 adaptive recovery: how many times this task's remaining
+  /// plan has already been automatically revised after an observed
+  /// failure. Bounded by `maxReplans` — see
+  /// backend/services/taskOrchestratorService.ts#attemptReplan.
+  replanCount Int @default(0)
+  /// Sprint 8: upper bound on automatic replans for this task before
+  /// NEXUS stops trying alternatives and asks the user for help instead.
+  maxReplans  Int @default(2)
+  /// Sprint 8 completion intelligence: a human-readable report generated
+  /// once the task reaches a terminal state (COMPLETED/FAILED/CANCELLED)
+  /// — what was verified, what wasn't, and why. Never set while the task
+  /// is RUNNING/PAUSED/PENDING.
+  completionSummary String?
+  /// Sprint 8 completion intelligence: true only once NEXUS has
+  /// independently verified the requested outcome (e.g. a file/screen
+  /// check actually passed) — never true merely because every step's
+  /// action was issued without contradiction. Meaningless while the task
+  /// hasn't reached a terminal state yet.
+  fullyVerified Boolean @default(false)
   conversationId String?
   conversation   Conversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull)
   agentSessionId String?
@@ -102,6 +126,7 @@ model Task {
   executionLogs     ExecutionLog[]
   approvalRequests  ApprovalRequest[]
   messages          Message[]
+  replans           TaskReplan[]
 
   @@index([status])
   @@index([createdAt])
@@ -142,6 +167,23 @@ model TaskStep {
   /// resumed run can check what actually happened instead of
   /// resubmitting and risking a duplicate side effect.
   pendingAgentActionId String?
+  /// Sprint 8 adaptive planning: a pre-declared fallback action the AI
+  /// planner proposed up front for when the primary action's target may
+  /// be unavailable (e.g. a different approved app) — validated against
+  /// the exact same fixed catalog as `actionKind`. Only ever considered
+  /// by the orchestrator's adaptive-recovery pass after an observed
+  /// failure; never executed directly in place of `actionKind`.
+  alternativeActionKind       String?
+  alternativeActionParameters Json?
+  /// Sprint 8 adaptive recovery: true when this step was inserted by
+  /// automatic replanning rather than the original AI-proposed plan —
+  /// shown on the dashboard so the user can see why the plan changed.
+  isReplanned Boolean @default(false)
+  /// Sprint 8 observation: a short note on the desktop state NEXUS
+  /// observed immediately before/after attempting this step (e.g. the
+  /// active window title) — not a screenshot, just enough to explain a
+  /// decision on the dashboard.
+  observation String?
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
@@ -149,6 +191,36 @@ model TaskStep {
   approvalRequests ApprovalRequest[]
 
   @@unique([taskId, order])
+  @@index([taskId])
+}
+
+/// Sprint 8 adaptive recovery: one append-only record of the orchestrator
+/// asking the AI to revise a task's remaining plan after an observed
+/// failure (e.g. an application didn't open, or an unexpected screen
+/// appeared). Kept as its own structured record — never edited — so the
+/// dashboard can show "why NEXUS changed its plan" without parsing
+/// free-text execution logs. Recorded whether or not the AI's proposed
+/// revision was actually accepted (`accepted`), so a declined/failed
+/// replan attempt still counts toward `Task.replanCount` and is visible.
+model TaskReplan {
+  id          String   @id @default(cuid())
+  taskId      String
+  task        Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  /// Order of the step that triggered this replan.
+  atStepOrder Int
+  /// The observed failure/condition that prompted replanning.
+  reason      String
+  /// JSON array of the descriptions of the steps that were superseded.
+  previousSteps Json
+  /// JSON array of the descriptions of the steps NEXUS proposed instead
+  /// (empty when no safe alternative was found/accepted).
+  newSteps      Json
+  /// Whether the proposed revision passed validation against the fixed
+  /// action catalog and was actually applied to the task's remaining
+  /// steps.
+  accepted      Boolean
+  createdAt     DateTime @default(now())
+
   @@index([taskId])
 }
 

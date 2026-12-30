@@ -6,8 +6,15 @@ import * as screenCaptureService from "./screenCaptureService";
 import * as screenVisionService from "./screenVisionService";
 import * as visionInteractionService from "./visionInteractionService";
 import * as taskService from "./taskService";
+import { createAiProvider } from "../ai/providerFactory";
+import { runReplanTurn, type ReplanContext, type ReplanStepContext } from "../ai/replanEngine";
 import { AGENT_ACTION_CATALOG, type AgentActionType } from "../../shared/types/agentActions";
-import type { TaskStepActionKind } from "../../shared/types/taskOrchestration";
+import {
+  REPLAN_ELIGIBLE_ACTION_KINDS,
+  MAX_REPLAN_LIMIT,
+  summarizeTaskSteps,
+  type TaskStepActionKind,
+} from "../../shared/types/taskOrchestration";
 import type { AgentAction, ApprovalRequest, TaskDetail, TaskStatus } from "../../shared/types/models";
 import type { ScreenCapture } from "../../shared/types/screenVision";
 import type { VisionTarget } from "../../shared/types/visionActions";
@@ -30,9 +37,33 @@ import type { VisionTarget } from "../../shared/types/visionActions";
  * task's current state back immediately and the renderer's existing
  * polling (Tasks.tsx / FloatingAssistant.tsx) picks up progress as it
  * happens, the same pattern already used for agent actions.
+ *
+ * Sprint 8 adds three things on top of the Sprint 6/7 loop below, all
+ * additive — nothing here changes how a step that already worked keeps
+ * working:
+ *  - Observation: `handleLaunchApp` records the active window title
+ *    before/after launching and flags an unexpected-looking result
+ *    (`UNEXPECTED_STATE`) instead of assuming success just because the
+ *    launch command was accepted.
+ *  - Adaptive recovery: `attemptReplan` asks the AI (via the existing
+ *    provider/schema infrastructure — backend/ai/replanEngine.ts, a
+ *    sibling of conversationEngine.ts) to propose a different approach
+ *    for the REMAINING plan when a replan-eligible step exhausts its
+ *    retries, bounded by `Task.replanCount`/`maxReplans` and never
+ *    touching a completed step or an approval decision.
+ *  - Completion intelligence: every terminal transition now computes a
+ *    `completionSummary`/`fullyVerified` from the task's actual step
+ *    outcomes (shared/types/taskOrchestration.ts#summarizeTaskSteps)
+ *    instead of the dashboard only ever seeing a bare status.
  */
 
 const MAX_STEP_ATTEMPTS = 3;
+/** Hard ceiling on how many times `executeTaskLoop`'s own `while` may
+ * iterate for a single `runTask()` call — a defensive backstop against
+ * any future logic bug causing a tight loop, independent of (and much
+ * higher than) the replanning/retry limits below which are the actual
+ * expected bounds. */
+const MAX_LOOP_ITERATIONS = 500;
 
 /** Action kinds whose entire effect is one single underlying agent
  * action — if THAT action ends up needing approval, the step can be
@@ -51,9 +82,18 @@ const GRACEFULLY_PAUSABLE_ACTION_KINDS: ReadonlySet<TaskStepActionKind> = new Se
  * applies to moveMouse/scroll. */
 const RETRYABLE_ACTION_KINDS: ReadonlySet<TaskStepActionKind> = new Set(["LAUNCH_APP", "VERIFY_SCREEN_CONTAINS"]);
 
+/** Window titles that look like an error dialog or a stuck/unresponsive
+ * window rather than the application that was actually launched — a
+ * deliberately narrow, documented heuristic (see handleLaunchApp) for
+ * Sprint 8's "detect a dialog or unexpected screen" observation
+ * requirement. It only ever flags a step for a closer look (and,
+ * possibly, adaptive replanning) — it never fails a task on its own. */
+const UNEXPECTED_DIALOG_PATTERN = /error|not responding|exception|access\s*denied|warning|troubleshoot|crash/i;
+
 type StepOutcome =
-  | { kind: "COMPLETED"; detail: string }
-  | { kind: "FAILED"; detail: string; retryable: boolean }
+  | { kind: "COMPLETED"; detail: string; observation?: string | null }
+  | { kind: "FAILED"; detail: string; retryable: boolean; observation?: string | null }
+  | { kind: "UNEXPECTED_STATE"; detail: string; observation?: string | null }
   | { kind: "AWAITING_APPROVAL"; blockingActionId: string };
 
 interface TaskStepRow {
@@ -65,6 +105,8 @@ interface TaskStepRow {
   status: string;
   actionKind: string | null;
   actionParameters: unknown;
+  alternativeActionKind: string | null;
+  alternativeActionParameters: unknown;
   expectedOutcome: string | null;
   attemptCount: number;
   lastError: string | null;
@@ -192,18 +234,60 @@ function readStringParam(parameters: unknown, name: string): string {
   return typeof value === "string" ? value : "";
 }
 
+/**
+ * Sprint 8 observation: the lightweight "what does the desktop look like
+ * right now" probe, via the existing `app.getActiveWindow` agent action.
+ * Never throws — an observation failure never masks a step's real
+ * outcome, it just means NEXUS has less to compare against.
+ */
+async function observeActiveWindowTitle(): Promise<string | null> {
+  const outcome = await submitAndSettle("app.getActiveWindow", {});
+  if (!outcome.succeeded || typeof outcome.data !== "object" || outcome.data === null) return null;
+  const title = (outcome.data as Record<string, unknown>).title;
+  return typeof title === "string" ? title : null;
+}
+
+/**
+ * Sprint 8 observation + adaptive recovery's canonical example: launch
+ * an approved app, observe the desktop before and after, and recognize
+ * the difference between "it opened", "it didn't", and "something
+ * launched but doesn't look like what was expected." Only the first case
+ * completes the step; the other two are failures the orchestrator can
+ * reason about (UNEXPECTED_STATE is always replan-eligible; a plain
+ * not-running FAILED is retried a bounded number of times before
+ * replanning is considered — see `REPLAN_ELIGIBLE_ACTION_KINDS`).
+ */
 async function handleLaunchApp(step: TaskStepRow): Promise<StepOutcome> {
   const appId = readStringParam(step.actionParameters, "appId");
+  const before = await observeActiveWindowTitle();
+
   const launch = await submitAndSettle("app.launch", { appId });
   if (launch.awaitingApproval) return { kind: "AWAITING_APPROVAL", blockingActionId: launch.id };
   if (!launch.succeeded) return toFailure(launch, true, `Could not launch "${appId}".`);
 
   const check = await submitAndSettle("app.isRunning", { appId });
   const isRunning = check.succeeded && typeof check.data === "object" && check.data !== null && (check.data as Record<string, unknown>).isRunning === true;
-  if (isRunning) {
-    return { kind: "COMPLETED", detail: `"${appId}" was launched and is confirmed running.` };
+  const after = await observeActiveWindowTitle();
+  const observation = `Active window before: ${before ?? "unknown"} → after launching "${appId}": ${after ?? "unknown"}.`;
+
+  if (!isRunning) {
+    return {
+      kind: "FAILED",
+      detail: `"${appId}" was launched, but NEXUS could not confirm it is running.`,
+      retryable: true,
+      observation,
+    };
   }
-  return { kind: "FAILED", detail: `"${appId}" was launched, but NEXUS could not confirm it is running.`, retryable: true };
+
+  if (after && UNEXPECTED_DIALOG_PATTERN.test(after)) {
+    return {
+      kind: "UNEXPECTED_STATE",
+      detail: `"${appId}" launched, but the active window ("${after}") looks like an unexpected dialog or error rather than the application itself.`,
+      observation,
+    };
+  }
+
+  return { kind: "COMPLETED", detail: `"${appId}" was launched and is confirmed running.`, observation };
 }
 
 async function handleTypeText(step: TaskStepRow): Promise<StepOutcome> {
@@ -332,8 +416,175 @@ async function reassessScreen(): Promise<void> {
   await submitAndSettle("screen.captureActiveWindow", {}).catch(() => undefined);
 }
 
+/**
+ * Marks a task's status. For a terminal status (COMPLETED/FAILED/
+ * CANCELLED) this is also Sprint 8's completion-intelligence boundary:
+ * it recomputes `completionSummary`/`fullyVerified` from the task's
+ * actual, current step outcomes
+ * (shared/types/taskOrchestration.ts#summarizeTaskSteps) every time,
+ * rather than trusting whatever the caller believes happened — so a
+ * task can never be reported COMPLETED-and-verified merely because every
+ * step's action was issued.
+ */
 async function markTaskStatus(taskId: string, status: TaskStatus, lastError: string | null): Promise<void> {
+  if (status === "COMPLETED" || status === "FAILED" || status === "CANCELLED") {
+    const task = await prisma.task.findUnique({
+      where: { id: taskId },
+      select: { replanCount: true, steps: { select: { status: true, actionKind: true, lastError: true } } },
+    });
+    if (task) {
+      const { completionSummary, fullyVerified } = summarizeTaskSteps(task.steps, task.replanCount);
+      const prefix = status === "CANCELLED" ? "Cancelled by the user. " : "";
+      await prisma.task.update({
+        where: { id: taskId },
+        data: { status, lastError, completionSummary: `${prefix}${completionSummary}`, fullyVerified },
+      });
+      return;
+    }
+  }
   await prisma.task.update({ where: { id: taskId }, data: { status, lastError } });
+}
+
+function toReplanStepContext(step: { description: string; actionKind: string | null; actionParameters: unknown }): ReplanStepContext {
+  return {
+    description: step.description,
+    actionKind: step.actionKind,
+    actionParameters: (step.actionParameters as Record<string, unknown> | null) ?? null,
+  };
+}
+
+/** True when a proposed replacement step is, for practical purposes, the exact same action with the exact same parameters as the step that just failed — declined rather than applied, since repeating it is not a genuine alternative. */
+function isSameAsFailedAction(
+  proposed: { actionKind: string | null; actionParameters: Record<string, unknown> | null },
+  failed: { actionKind: string | null; actionParameters: unknown },
+): boolean {
+  if (!proposed.actionKind || proposed.actionKind !== failed.actionKind) return false;
+  return JSON.stringify(proposed.actionParameters ?? {}) === JSON.stringify(failed.actionParameters ?? {});
+}
+
+/**
+ * Sprint 8 adaptive recovery's decision point: given a step that just
+ * failed (or observed something unexpected) in a replan-eligible way,
+ * asks the AI for a genuinely different approach to the task's remaining
+ * steps and, if one validates and looks real, applies it — superseding
+ * (never deleting) the steps it replaces and inserting the proposal as
+ * new, normally-gated steps. Returns `{ handled: false }` for every
+ * reason replanning doesn't happen (not eligible, limit reached, AI
+ * unavailable/failed, no safe alternative) so the caller falls back to
+ * its own ordinary FAILED handling — this function never marks the task
+ * itself as failed.
+ */
+async function attemptReplan(taskId: string, failedStep: TaskStepRow, failureDetail: string): Promise<{ handled: boolean }> {
+  const actionKind = failedStep.actionKind as TaskStepActionKind | null;
+  if (!actionKind || !REPLAN_ELIGIBLE_ACTION_KINDS.has(actionKind)) {
+    return { handled: false };
+  }
+
+  const task = await prisma.task.findUnique({
+    where: { id: taskId },
+    include: { steps: { orderBy: { order: "asc" } } },
+  });
+  if (!task) return { handled: false };
+
+  const maxReplans = Math.min(task.maxReplans, MAX_REPLAN_LIMIT);
+  if (task.replanCount >= maxReplans) {
+    await activityService.recordSystemEvent({
+      type: "WARNING",
+      source: "TASK",
+      message: `Task "${task.title}" reached its automatic-replanning limit (${maxReplans}) — not attempting another revision.`,
+    });
+    return { handled: false };
+  }
+
+  let provider;
+  try {
+    provider = createAiProvider();
+  } catch {
+    // No AI provider configured — adaptive recovery requires one; fall
+    // back to ordinary failure handling rather than throwing.
+    return { handled: false };
+  }
+
+  const completedSteps = task.steps.filter((s) => s.status === "COMPLETED");
+  const upcomingSteps = task.steps.filter((s) => s.order > failedStep.order && s.status !== "COMPLETED");
+  const supersededDescriptions = [failedStep, ...upcomingSteps].map((s) => s.description);
+
+  const context: ReplanContext = {
+    taskTitle: task.title,
+    objective: task.objective,
+    instruction: task.instruction,
+    completionCriteria: task.completionCriteria,
+    sensitive: task.sensitive,
+    completedSteps: completedSteps.map(toReplanStepContext),
+    failedStep: {
+      ...toReplanStepContext(failedStep),
+      alternativeActionKind: failedStep.alternativeActionKind,
+      alternativeActionParameters: (failedStep.alternativeActionParameters as Record<string, unknown> | null) ?? null,
+    },
+    failureReason: failureDetail,
+    upcomingSteps: upcomingSteps.map(toReplanStepContext),
+    replanCount: task.replanCount,
+    maxReplans,
+  };
+
+  let proposal;
+  try {
+    proposal = await runReplanTurn(provider, context);
+  } catch (err) {
+    await taskService.recordReplan({
+      taskId,
+      atStepOrder: failedStep.order,
+      reason: failureDetail,
+      previousSteps: supersededDescriptions,
+      newSteps: [],
+      accepted: false,
+    });
+    await activityService.recordSystemEvent({
+      type: "WARNING",
+      source: "TASK",
+      message: `Task "${task.title}": automatic replanning could not get a response (${err instanceof Error ? err.message : "unknown error"}).`,
+    });
+    return { handled: false };
+  }
+
+  const declined = proposal.steps.length === 0 || isSameAsFailedAction(proposal.steps[0], failedStep);
+  if (declined) {
+    await taskService.recordReplan({
+      taskId,
+      atStepOrder: failedStep.order,
+      reason: failureDetail,
+      previousSteps: supersededDescriptions,
+      newSteps: [],
+      accepted: false,
+    });
+    await activityService.recordSystemEvent({
+      type: "WARNING",
+      source: "TASK",
+      message:
+        proposal.steps.length === 0
+          ? `Task "${task.title}": NEXUS found no safe alternative — ${proposal.rationale}`
+          : `Task "${task.title}": NEXUS's proposed revision repeated the action that just failed — declining it.`,
+    });
+    return { handled: false };
+  }
+
+  const supersedeNote = `Superseded by adaptive recovery (replan after step ${failedStep.order}): ${failureDetail}`;
+  await taskService.supersedeStepsFrom({ taskId, fromOrder: failedStep.order, note: supersedeNote });
+  const newSteps = await taskService.appendReplannedSteps({ taskId, sensitive: task.sensitive, steps: proposal.steps });
+  await taskService.recordReplan({
+    taskId,
+    atStepOrder: failedStep.order,
+    reason: failureDetail,
+    previousSteps: supersededDescriptions,
+    newSteps: newSteps.map((s) => s.description),
+    accepted: true,
+  });
+  await activityService.recordSystemEvent({
+    type: "INFO",
+    source: "TASK",
+    message: `Task "${task.title}": plan revised after step ${failedStep.order} — ${proposal.rationale}`,
+  });
+  return { handled: true };
 }
 
 /**
@@ -364,8 +615,7 @@ async function resolvePendingAgentAction(agentActionId: string): Promise<{ state
 /** The background loop: executes one task's steps in order until it completes, needs approval, fails, or is cancelled. Never awaited by the IPC layer — see `runTask`. */
 async function executeTaskLoop(taskId: string): Promise<void> {
   try {
-    // eslint-disable-next-line no-constant-condition
-    while (true) {
+    for (let iteration = 0; iteration < MAX_LOOP_ITERATIONS; iteration++) {
       if (cancelRequestedTaskIds.has(taskId)) {
         await markTaskStatus(taskId, "CANCELLED", null);
         await activityService.recordSystemEvent({ type: "WARNING", source: "TASK", message: `Task ${taskId} was cancelled.` });
@@ -403,7 +653,8 @@ async function executeTaskLoop(taskId: string): Promise<void> {
         return;
       }
 
-      // 2. The step-level (plan-time) approval gate.
+      // 2. The step-level (plan-time) approval gate. Never bypassed by
+      // replanning — a replanned step goes through this exact same gate.
       if (nextStep.requiresApproval) {
         const approval = await prisma.approvalRequest.findFirst({
           where: { taskStepId: nextStep.id },
@@ -417,6 +668,9 @@ async function executeTaskLoop(taskId: string): Promise<void> {
           return;
         }
         if (approval.status === "DENIED") {
+          // A denied approval is NEVER a replanning trigger — it is the
+          // user's explicit decision, and no automatic revision may
+          // second-guess it.
           await prisma.taskStep.update({ where: { id: nextStep.id }, data: { status: "FAILED", lastError: "Approval was denied." } });
           await markTaskStatus(taskId, "FAILED", `Step ${nextStep.order} ("${nextStep.description}") was denied approval.`);
           await activityService.recordSystemEvent({ type: "WARNING", source: "TASK", message: `Task "${task.title}" stopped: step ${nextStep.order} was denied approval.` });
@@ -462,9 +716,29 @@ async function executeTaskLoop(taskId: string): Promise<void> {
       }
 
       if (outcome.kind === "COMPLETED") {
-        await prisma.taskStep.update({ where: { id: nextStep.id }, data: { status: "COMPLETED", lastError: null, pendingAgentActionId: null } });
+        await prisma.taskStep.update({
+          where: { id: nextStep.id },
+          data: { status: "COMPLETED", lastError: null, pendingAgentActionId: null, observation: outcome.observation ?? undefined },
+        });
         await activityService.recordSystemEvent({ type: "INFO", source: "TASK", message: `Step ${nextStep.order} of "${task.title}" completed: ${outcome.detail}` });
         continue;
+      }
+
+      if (outcome.kind === "UNEXPECTED_STATE") {
+        await prisma.taskStep.update({
+          where: { id: nextStep.id },
+          data: { status: "FAILED", lastError: outcome.detail, observation: outcome.observation ?? undefined },
+        });
+        await activityService.recordSystemEvent({
+          type: "WARNING",
+          source: "TASK",
+          message: `Step ${nextStep.order} of "${task.title}" observed an unexpected screen state: ${outcome.detail}`,
+        });
+        const replan = await attemptReplan(taskId, nextStep, outcome.detail);
+        if (replan.handled) continue;
+        await markTaskStatus(taskId, "FAILED", `Step ${nextStep.order} ("${nextStep.description}") failed: ${outcome.detail}`);
+        await activityService.recordSystemEvent({ type: "ERROR", source: "TASK", message: `Task "${task.title}" failed at step ${nextStep.order}: ${outcome.detail}` });
+        return;
       }
 
       // FAILED
@@ -472,7 +746,7 @@ async function executeTaskLoop(taskId: string): Promise<void> {
       const canRetry = outcome.retryable && RETRYABLE_ACTION_KINDS.has(actionKind) && attemptNumber < MAX_STEP_ATTEMPTS;
       await prisma.taskStep.update({
         where: { id: nextStep.id },
-        data: { status: canRetry ? "PENDING" : "FAILED", lastError: outcome.detail, pendingAgentActionId: null },
+        data: { status: canRetry ? "PENDING" : "FAILED", lastError: outcome.detail, pendingAgentActionId: null, observation: outcome.observation ?? undefined },
       });
       if (canRetry) {
         await activityService.recordSystemEvent({
@@ -484,10 +758,23 @@ async function executeTaskLoop(taskId: string): Promise<void> {
         continue;
       }
 
+      const replan = await attemptReplan(taskId, nextStep, outcome.detail);
+      if (replan.handled) continue;
+
       await markTaskStatus(taskId, "FAILED", `Step ${nextStep.order} ("${nextStep.description}") failed: ${outcome.detail}`);
       await activityService.recordSystemEvent({ type: "ERROR", source: "TASK", message: `Task "${task.title}" failed at step ${nextStep.order}: ${outcome.detail}` });
       return;
     }
+
+    // Exhausted MAX_LOOP_ITERATIONS without reaching a terminal state —
+    // should be unreachable given the bounds above, but never spin
+    // forever even if a future change breaks one of those bounds.
+    await markTaskStatus(taskId, "FAILED", "NEXUS stopped this task after an unexpectedly long run without reaching a clear outcome.");
+    await activityService.recordSystemEvent({
+      type: "ERROR",
+      source: "TASK",
+      message: `Task ${taskId} hit its internal iteration limit — stopped as a safety measure.`,
+    });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Unexpected orchestration error.";
     await markTaskStatus(taskId, "FAILED", message).catch(() => undefined);

@@ -107,6 +107,98 @@ export const TASK_STEP_ACTION_KINDS: TaskStepActionKind[] = Object.keys(
   TASK_STEP_ACTION_CATALOG,
 ) as TaskStepActionKind[];
 
+/**
+ * Sprint 8 adaptive recovery defaults. `DEFAULT_MAX_REPLANS` is the
+ * per-task budget `taskService.createTaskFromPlan` persists onto a new
+ * Task (overridable per task via `Task.maxReplans`); `MAX_REPLAN_LIMIT`
+ * is a hard ceiling nothing may configure above, so a misconfigured task
+ * can never cause unbounded automatic replanning. Both live here (not
+ * buried in the orchestrator) so they're part of the same auditable,
+ * shared vocabulary as the action catalog above.
+ */
+export const DEFAULT_MAX_REPLANS = 2;
+export const MAX_REPLAN_LIMIT = 5;
+
+/** Action kinds whose failure Sprint 8's adaptive-recovery pass is
+ * allowed to ask the AI to revise the remaining plan for. Deliberately a
+ * narrow subset: every kind here is read-only or safely re-issuable
+ * (launching an app again, re-finding a target, re-checking the screen)
+ * — never SAVE_FILE_AS (a multi-part, side-effecting composite we must
+ * not blindly re-attempt differently), TYPE_TEXT, or SEND_SHORTCUT
+ * (nothing about "try a different app" helps a typing/shortcut failure
+ * anyway). This is the actual enforcement of "never automatically repeat
+ * a destructive action" at the replanning boundary, not just a policy
+ * described in a comment elsewhere. */
+export const REPLAN_ELIGIBLE_ACTION_KINDS: ReadonlySet<TaskStepActionKind> = new Set([
+  "LAUNCH_APP",
+  "VISION_CLICK",
+  "VERIFY_SCREEN_CONTAINS",
+]);
+
+export interface TaskStepSummary {
+  status: string;
+  actionKind: string | null;
+  lastError: string | null;
+}
+
+/**
+ * Sprint 8 completion intelligence: a pure function (no I/O, easy to
+ * unit test) that turns a finished task's steps into (a) a human-
+ * readable report of what actually happened and (b) whether NEXUS
+ * independently verified the requested outcome, as opposed to merely
+ * having issued every step's action. `SAVE_FILE_AS` and
+ * `VERIFY_SCREEN_CONTAINS` are the two action kinds whose own handler
+ * (see taskOrchestratorService.ts) never marks a step COMPLETED without
+ * first checking the resulting screen — so "at least one such step
+ * reached COMPLETED" is the real, checkable signal that something
+ * claimed-done was actually confirmed, not just attempted. A plan that
+ * never made a verifiable claim in the first place (e.g. "open
+ * Calculator and tell me the result") has nothing to contradict, so it
+ * is reported as verified too — this function only ever downgrades
+ * `fullyVerified` when a verifiable claim existed and nothing confirmed
+ * it, never invents a verification that didn't happen.
+ */
+export function summarizeTaskSteps(
+  steps: TaskStepSummary[],
+  replanCount: number,
+): { completionSummary: string; fullyVerified: boolean } {
+  const completed = steps.filter((s) => s.status === "COMPLETED");
+  const superseded = steps.filter((s) => s.status === "SKIPPED" && (s.lastError ?? "").startsWith("Superseded by adaptive recovery"));
+  const skippedInformational = steps.filter((s) => s.status === "SKIPPED" && !superseded.includes(s));
+  const failed = steps.filter((s) => s.status === "FAILED");
+
+  const verifyingKinds: ReadonlySet<string> = new Set(["SAVE_FILE_AS", "VERIFY_SCREEN_CONTAINS"]);
+  const hadVerifiableClaim = steps.some((s) => s.actionKind !== null && verifyingKinds.has(s.actionKind));
+  const verifiedSucceeded = completed.some((s) => s.actionKind !== null && verifyingKinds.has(s.actionKind));
+  const fullyVerified = !hadVerifiableClaim || verifiedSucceeded;
+
+  const lines: string[] = [];
+  lines.push(`${completed.length} of ${steps.length} step(s) completed.`);
+  if (failed.length > 0) lines.push(`${failed.length} step(s) failed.`);
+  if (skippedInformational.length > 0) {
+    lines.push(`${skippedInformational.length} step(s) had no supported action and were skipped.`);
+  }
+  if (superseded.length > 0) {
+    lines.push(`${superseded.length} step(s) were superseded by automatic plan revisions.`);
+  }
+  if (replanCount > 0) {
+    lines.push(`The plan was automatically revised ${replanCount} time(s) during execution.`);
+  }
+  if (hadVerifiableClaim) {
+    lines.push(
+      fullyVerified
+        ? "NEXUS independently verified the requested outcome (a file or on-screen check actually passed)."
+        : "NEXUS could not independently verify the requested outcome — do not treat this as confirmed.",
+    );
+  } else {
+    lines.push(
+      "This task had nothing independently verifiable on screen or disk — completion reflects that every action was issued and reported success, not an independent confirmation.",
+    );
+  }
+
+  return { completionSummary: lines.join(" "), fullyVerified };
+}
+
 export class TaskStepActionValidationError extends Error {}
 
 /**

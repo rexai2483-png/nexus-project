@@ -115,6 +115,22 @@ export interface Task {
   status: TaskStatus;
   /** Why the task last stopped running, set only once NEXUS determined the run actually failed. */
   lastError: string | null;
+  /**
+   * Sprint 8: things the AI assumed/filled in while planning rather than
+   * being told explicitly — e.g. a generic placeholder used because the
+   * user didn't specify exact content. Shown separately from
+   * `instruction` so an assumption is never presented as something the
+   * user actually asked for. Empty when the plan needed no assumptions.
+   */
+  assumptions: string[];
+  /** Sprint 8 adaptive recovery: how many times this task's remaining plan has already been automatically revised. */
+  replanCount: number;
+  /** Sprint 8 adaptive recovery: upper bound on automatic replans before NEXUS stops and asks the user for help. */
+  maxReplans: number;
+  /** Sprint 8 completion intelligence: human-readable report of what was verified/left incomplete, set once the task reaches a terminal state. */
+  completionSummary: string | null;
+  /** Sprint 8 completion intelligence: true only once NEXUS independently verified the requested outcome — never true merely because every step's action was issued. Meaningless before a terminal state. */
+  fullyVerified: boolean;
   conversationId: string | null;
   createdAt: string;
   updatedAt: string;
@@ -136,13 +152,44 @@ export interface TaskStep {
   expectedOutcome: string | null;
   attemptCount: number;
   lastError: string | null;
+  /**
+   * Sprint 8 adaptive planning: a pre-declared fallback action (from the
+   * same fixed catalog as `actionKind`) the AI planner proposed up front
+   * for when the primary action's target may be unavailable. Only ever
+   * considered by the orchestrator's adaptive-recovery pass, never run
+   * directly in place of `actionKind`.
+   */
+  alternativeActionKind: string | null;
+  alternativeActionParameters: Record<string, unknown> | null;
+  /** Sprint 8 adaptive recovery: true when this step was inserted by automatic replanning rather than the original AI-proposed plan. */
+  isReplanned: boolean;
+  /** Sprint 8 observation: a short note on the desktop state NEXUS observed around this step (e.g. the active window title) — never a full screenshot. */
+  observation: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/**
+ * Sprint 8 adaptive recovery: one record of the orchestrator asking the
+ * AI to revise a task's remaining plan after an observed failure. See
+ * prisma/schema.prisma's `TaskReplan` model for the full field docs.
+ */
+export interface TaskReplan {
+  id: string;
+  taskId: string;
+  atStepOrder: number;
+  reason: string;
+  previousSteps: string[];
+  newSteps: string[];
+  accepted: boolean;
+  createdAt: string;
 }
 
 export interface TaskDetail extends Task {
   steps: TaskStep[];
   approvalRequests: ApprovalRequest[];
+  /** Sprint 8: every adaptive-recovery replan event for this task, oldest first. Optional only for backward-compatible call sites (e.g. preview fixtures) that have none to show. */
+  replans?: TaskReplan[];
 }
 
 export interface ExecutionLog {

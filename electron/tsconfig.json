@@ -15,5 +15,6 @@
     "rootDir": "..",
     "types": ["node"]
   },
-  "include": ["../electron/**/*.ts", "../backend/**/*.ts", "../shared/**/*.ts"]
+  "include": ["../electron/**/*.ts", "../backend/**/*.ts", "../shared/**/*.ts"],
+  "exclude": ["../**/*.test.ts", "../**/__mocks__/**", "../test/**"]
 }

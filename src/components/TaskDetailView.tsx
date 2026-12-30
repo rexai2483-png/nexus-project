@@ -85,6 +85,32 @@ export function TaskDetailView({ task, onRun, onCancel, actionPending, actionErr
           <p className="mt-1 text-sm text-nexus-text-muted">{task.lastError}</p>
         </div>
       ) : null}
+
+      {/* Sprint 8 completion intelligence: shown on every terminal status,
+          and deliberately distinct in tone from the plain status dot above
+          — a COMPLETED task that NEXUS could not independently verify gets
+          an amber notice here, never a plain "all good" green. */}
+      {task.completionSummary && (task.status === "COMPLETED" || task.status === "FAILED" || task.status === "CANCELLED") ? (
+        <div
+          className={[
+            "mt-4 rounded-md border p-3",
+            task.status === "COMPLETED" && !task.fullyVerified
+              ? "border-nexus-warning/40 bg-nexus-warning/10"
+              : "border-nexus-border bg-nexus-bg",
+          ].join(" ")}
+        >
+          <p
+            className={[
+              "text-[11px] uppercase tracking-wide",
+              task.status === "COMPLETED" && !task.fullyVerified ? "text-nexus-warning" : "text-nexus-text-faint",
+            ].join(" ")}
+          >
+            {task.status === "COMPLETED" ? (task.fullyVerified ? "Completed — verified" : "Completed — not independently verified") : "Outcome"}
+          </p>
+          <p className="mt-1 text-sm text-nexus-text-muted">{task.completionSummary}</p>
+        </div>
+      ) : null}
+
       {task.status === "PAUSED" ? (
         <div className="mt-4 rounded-md border border-nexus-warning/40 bg-nexus-warning/10 p-3">
           <p className="text-sm text-nexus-text-muted">
@@ -99,12 +125,33 @@ export function TaskDetailView({ task, onRun, onCancel, actionPending, actionErr
         <dd className="text-right text-nexus-text-muted">{formatTimestamp(task.createdAt)}</dd>
         <dt>Pending approvals</dt>
         <dd className="text-right text-nexus-text-muted">{task.pendingApprovalCount}</dd>
+        {task.replanCount > 0 ? (
+          <>
+            <dt>Plan revisions</dt>
+            <dd className="text-right text-nexus-text-muted">
+              {task.replanCount} of {task.maxReplans} allowed
+            </dd>
+          </>
+        ) : null}
       </dl>
 
       {task.instruction ? (
         <div className="mt-4 rounded-md border border-nexus-border bg-nexus-bg p-3">
           <p className="text-[11px] uppercase tracking-wide text-nexus-text-faint">Original instruction</p>
           <p className="mt-1 text-sm text-nexus-text-muted">“{task.instruction}”</p>
+        </div>
+      ) : null}
+
+      {task.assumptions.length > 0 ? (
+        <div className="mt-4 rounded-md border border-nexus-border bg-nexus-bg p-3">
+          <p className="text-[11px] uppercase tracking-wide text-nexus-text-faint">
+            What NEXUS assumed (not something you asked for)
+          </p>
+          <ul className="mt-1 list-inside list-disc space-y-1 text-sm text-nexus-text-muted">
+            {task.assumptions.map((assumption, index) => (
+              <li key={`${index}-${assumption}`}>{assumption}</li>
+            ))}
+          </ul>
         </div>
       ) : null}
 
@@ -125,6 +172,11 @@ export function TaskDetailView({ task, onRun, onCancel, actionPending, actionErr
                 </div>
                 <div className="flex shrink-0 flex-col items-end gap-1">
                   <StatusDot tone={STEP_STATUS_TONE[step.status]} label={TASK_STEP_STATUS_LABEL[step.status]} />
+                  {step.isReplanned ? (
+                    <span className="rounded border border-nexus-accent/40 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-nexus-accent">
+                      Added by replanning
+                    </span>
+                  ) : null}
                   {step.requiresApproval ? (
                     <span className="rounded border border-nexus-warning/40 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-nexus-warning">
                       Needs approval
@@ -132,10 +184,12 @@ export function TaskDetailView({ task, onRun, onCancel, actionPending, actionErr
                   ) : null}
                 </div>
               </div>
-              {step.actionKind || step.expectedOutcome || step.attemptCount > 0 || step.lastError ? (
+              {step.actionKind || step.expectedOutcome || step.attemptCount > 0 || step.lastError || step.observation || step.alternativeActionKind ? (
                 <div className="mt-2 ml-5 space-y-1 border-l border-nexus-border pl-3 text-[11px] text-nexus-text-faint">
                   {step.actionKind ? <p>Action: {step.actionKind}</p> : <p>No executable action — informational only.</p>}
                   {step.expectedOutcome ? <p>Expected: {step.expectedOutcome}</p> : null}
+                  {step.alternativeActionKind ? <p>Pre-approved fallback: {step.alternativeActionKind}</p> : null}
+                  {step.observation ? <p>Observed: {step.observation}</p> : null}
                   {step.attemptCount > 1 ? <p>Attempts: {step.attemptCount}</p> : null}
                   {step.lastError ? <p className="text-nexus-danger">{step.lastError}</p> : null}
                 </div>
@@ -144,6 +198,37 @@ export function TaskDetailView({ task, onRun, onCancel, actionPending, actionErr
           ))}
         </ol>
       </div>
+
+      {task.replans && task.replans.length > 0 ? (
+        <div className="mt-5">
+          <p className="mb-2 text-xs font-medium uppercase tracking-wide text-nexus-text-faint">
+            Why NEXUS changed its plan · {task.replans.length}
+          </p>
+          <ol className="space-y-2">
+            {task.replans.map((replan) => (
+              <li key={replan.id} className="rounded-md border border-nexus-border bg-nexus-bg p-3 text-sm">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-nexus-text">After step {replan.atStepOrder}</span>
+                  <span
+                    className={[
+                      "rounded px-1.5 py-0.5 text-[10px] uppercase tracking-wide",
+                      replan.accepted ? "border border-nexus-accent/40 text-nexus-accent" : "border border-nexus-text-faint/40 text-nexus-text-faint",
+                    ].join(" ")}
+                  >
+                    {replan.accepted ? "Revised" : "No change applied"}
+                  </span>
+                </div>
+                <p className="mt-1 text-nexus-text-muted">{replan.reason}</p>
+                {replan.accepted && replan.newSteps.length > 0 ? (
+                  <p className="mt-1 text-[11px] text-nexus-text-faint">
+                    New steps: {replan.newSteps.join("; ")}
+                  </p>
+                ) : null}
+              </li>
+            ))}
+          </ol>
+        </div>
+      ) : null}
 
       {task.requiredResources.length > 0 ? (
         <div className="mt-5">

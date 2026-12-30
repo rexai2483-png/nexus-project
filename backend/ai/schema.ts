@@ -17,9 +17,71 @@ import type { AiResponseSchema } from "./types";
  * before anything is persisted or shown to the user. Schema adherence
  * from the provider is strong but not a guarantee — this module is the
  * actual trust boundary.
+ *
+ * Sprint 8 extends this with explicit, structural "objective
+ * understanding": every plan step may declare a pre-approved
+ * `alternativeActionKind` fallback (considered only by Sprint 8's
+ * adaptive-recovery pass in taskOrchestratorService.ts, never executed
+ * directly), and every plan carries `assumptions` — things the AI filled
+ * in itself rather than being told, surfaced separately on the dashboard
+ * so an assumption is never presented as an instruction. The same
+ * step-schema/validation this file builds is reused, unchanged, by
+ * backend/ai/replanEngine.ts for mid-execution plan revisions — there is
+ * exactly one vocabulary for "what a step can be," never two.
  */
 
 export const RESPOND_TOOL_NAME = "respond_to_user";
+
+/** One JSON-Schema property definition for a single plan step — shared, unmodified, between the initial plan (`RESPOND_SCHEMA`) and a later replan (`backend/ai/replanEngine.ts`'s `REPLAN_SCHEMA`) so there is exactly one place that declares what a step can look like. */
+export function buildStepItemSchema(): Record<string, unknown> {
+  const actionKindDescription =
+    "Omit entirely if this step has no supported, directly executable action (a purely descriptive/informational " +
+    "step) — never invent a kind outside this fixed list. " +
+    Object.values(TASK_STEP_ACTION_CATALOG)
+      .map((def) => `${def.kind}: ${def.description} Parameters: ${def.params.map((p) => `${p.name}${p.required ? "" : "?"}`).join(", ") || "(none)"}.`)
+      .join(" ");
+
+  return {
+    type: "object",
+    properties: {
+      description: { type: "string" },
+      requiresApproval: {
+        type: "boolean",
+        description: "True if this specific step should require explicit user approval before NEXUS may ever act on it.",
+      },
+      actionKind: {
+        type: "string",
+        enum: TASK_STEP_ACTION_KINDS,
+        description: actionKindDescription,
+      },
+      actionParameters: {
+        type: "object",
+        description: "Parameters for `actionKind`, matching exactly the fields that kind declares. Omit if actionKind is omitted.",
+      },
+      alternativeActionKind: {
+        type: "string",
+        enum: TASK_STEP_ACTION_KINDS,
+        description:
+          "Optional pre-approved fallback from the SAME fixed list, for when the primary action's target may not be " +
+          "available (e.g. a different approved application). Only ever considered automatically if the primary " +
+          "action is observed to fail in a way that makes it non-viable — never invent one outside this fixed list, " +
+          "and omit entirely if no sensible fallback exists.",
+      },
+      alternativeActionParameters: {
+        type: "object",
+        description: "Parameters for `alternativeActionKind`, matching exactly the fields that kind declares. Omit if alternativeActionKind is omitted.",
+      },
+      expectedOutcome: {
+        type: "string",
+        description:
+          "What should be true/visible on screen if this step actually succeeded — required for any step whose " +
+          "outcome actually matters (not purely cosmetic), so it can be verified rather than assumed. Omit only for " +
+          "a trivial step with nothing meaningful to verify.",
+      },
+    },
+    required: ["description", "requiresApproval"],
+  };
+}
 
 export const RESPOND_SCHEMA: AiResponseSchema = {
   name: RESPOND_TOOL_NAME,
@@ -45,7 +107,8 @@ export const RESPOND_SCHEMA: AiResponseSchema = {
         description:
           "What NEXUS says back to the user. For TASK/SENSITIVE this must explain, in plain " +
           "language, what NEXUS intends to do BEFORE any of it happens — NEXUS never implies the " +
-          "task has started or finished, because it has not executed anything.",
+          "task has started or finished, because it has not executed anything. For CLARIFICATION, " +
+          "this must ask a specific, short question naming exactly what information is missing.",
       },
       plan: {
         type: "object",
@@ -56,38 +119,7 @@ export const RESPOND_SCHEMA: AiResponseSchema = {
           steps: {
             type: "array",
             minItems: 1,
-            items: {
-              type: "object",
-              properties: {
-                description: { type: "string" },
-                requiresApproval: {
-                  type: "boolean",
-                  description: "True if this specific step should require explicit user approval before NEXUS may ever act on it.",
-                },
-                actionKind: {
-                  type: "string",
-                  enum: TASK_STEP_ACTION_KINDS,
-                  description:
-                    "Omit entirely if this step has no supported, directly executable action (a purely " +
-                    "descriptive/informational step) — never invent a kind outside this fixed list. " +
-                    Object.values(TASK_STEP_ACTION_CATALOG)
-                      .map((def) => `${def.kind}: ${def.description} Parameters: ${def.params.map((p) => `${p.name}${p.required ? "" : "?"}`).join(", ") || "(none)"}.`)
-                      .join(" "),
-                },
-                actionParameters: {
-                  type: "object",
-                  description: "Parameters for `actionKind`, matching exactly the fields that kind declares. Omit if actionKind is omitted.",
-                },
-                expectedOutcome: {
-                  type: "string",
-                  description:
-                    "What should be true/visible on screen if this step actually succeeded — required for any " +
-                    "important/consequential step so it can be verified rather than assumed. Omit only for a " +
-                    "trivial step with nothing meaningful to verify.",
-                },
-              },
-              required: ["description", "requiresApproval"],
-            },
+            items: buildStepItemSchema(),
           },
           requiredResources: {
             type: "array",
@@ -103,8 +135,17 @@ export const RESPOND_SCHEMA: AiResponseSchema = {
             type: "string",
             description: "How NEXUS (or the user) would know the task is actually complete.",
           },
+          assumptions: {
+            type: "array",
+            items: { type: "string" },
+            description:
+              "Things YOU filled in or assumed because the user didn't specify them (e.g. a generic placeholder " +
+              "used in place of unspecified content, a default save location) — never fabricate specific facts " +
+              "(names, numbers, project details) the user never gave you; write a generic placeholder instead and " +
+              "list that choice here. Empty array only when the request left genuinely nothing to assume.",
+          },
         },
-        required: ["title", "objective", "steps", "requiredResources", "risks", "completionCriteria"],
+        required: ["title", "objective", "steps", "requiredResources", "risks", "completionCriteria", "assumptions"],
       },
     },
     required: ["intent", "reply"],
@@ -119,6 +160,9 @@ export interface StructuredPlanStep {
   /** One of shared/types/taskOrchestration.ts's TaskStepActionKind, or null for a purely descriptive step. */
   actionKind: TaskStepActionKind | null;
   actionParameters: Record<string, string> | null;
+  /** Sprint 8: a pre-approved fallback action kind, or null if none was proposed. */
+  alternativeActionKind: TaskStepActionKind | null;
+  alternativeActionParameters: Record<string, string> | null;
   expectedOutcome: string | null;
 }
 
@@ -129,6 +173,8 @@ export interface StructuredPlan {
   requiredResources: string[];
   risks: string[];
   completionCriteria: string;
+  /** Sprint 8: things the AI assumed/filled in rather than being told — see buildStepItemSchema's doc above. */
+  assumptions: string[];
 }
 
 export interface StructuredAiResponse {
@@ -153,6 +199,69 @@ function requireStringArray(value: unknown, field: string): string[] {
   return value;
 }
 
+/**
+ * Validates one step object against the fixed action catalog — shared by
+ * the initial plan validator below and backend/ai/replanEngine.ts, so a
+ * proposed step is held to the exact same standard whether it came from
+ * the first plan or a later revision.
+ */
+function validateStepObject(step: unknown, fieldPrefix: string): StructuredPlanStep {
+  if (typeof step !== "object" || step === null) {
+    throw new AiInvalidResponseError(`AI response field "${fieldPrefix}" must be an object.`);
+  }
+  const s = step as Record<string, unknown>;
+
+  function readAction(kindField: string, paramsField: string): { kind: TaskStepActionKind | null; parameters: Record<string, string> | null } {
+    const rawKind = s[kindField];
+    if (rawKind === undefined || rawKind === null) {
+      return { kind: null, parameters: null };
+    }
+    if (typeof rawKind !== "string") {
+      throw new AiInvalidResponseError(`AI response field "${fieldPrefix}.${kindField}" must be a string.`);
+    }
+    const rawParameters =
+      typeof s[paramsField] === "object" && s[paramsField] !== null ? (s[paramsField] as Record<string, unknown>) : {};
+    try {
+      const parameters = validateTaskStepActionParameters(rawKind, rawParameters);
+      return { kind: rawKind as TaskStepActionKind, parameters };
+    } catch (err) {
+      if (err instanceof TaskStepActionValidationError) {
+        throw new AiInvalidResponseError(`AI response field "${fieldPrefix}": ${err.message}`);
+      }
+      throw err;
+    }
+  }
+
+  const primary = readAction("actionKind", "actionParameters");
+  const alternative = readAction("alternativeActionKind", "alternativeActionParameters");
+
+  return {
+    description: requireString(s.description, `${fieldPrefix}.description`),
+    requiresApproval: typeof s.requiresApproval === "boolean" ? s.requiresApproval : false,
+    actionKind: primary.kind,
+    actionParameters: primary.parameters,
+    alternativeActionKind: alternative.kind,
+    alternativeActionParameters: alternative.parameters,
+    expectedOutcome: typeof s.expectedOutcome === "string" && s.expectedOutcome.trim() ? s.expectedOutcome : null,
+  };
+}
+
+/**
+ * Validates an array of proposed steps. `requireNonEmpty` is true for a
+ * brand-new plan (a task must have at least one step) and false for a
+ * replan proposal (an empty array is how the AI explicitly says "no safe
+ * alternative exists" — see backend/ai/replanEngine.ts).
+ */
+export function validateStepsArray(value: unknown, fieldPrefix: string, options: { requireNonEmpty: boolean }): StructuredPlanStep[] {
+  if (!Array.isArray(value)) {
+    throw new AiInvalidResponseError(`AI response field "${fieldPrefix}" must be an array.`);
+  }
+  if (options.requireNonEmpty && value.length === 0) {
+    throw new AiInvalidResponseError(`AI response field "${fieldPrefix}" must be a non-empty array.`);
+  }
+  return value.map((step, index) => validateStepObject(step, `${fieldPrefix}[${index}]`));
+}
+
 function validatePlan(value: unknown): StructuredPlan {
   if (typeof value !== "object" || value === null) {
     throw new AiInvalidResponseError(
@@ -161,44 +270,7 @@ function validatePlan(value: unknown): StructuredPlan {
   }
   const obj = value as Record<string, unknown>;
 
-  if (!Array.isArray(obj.steps) || obj.steps.length === 0) {
-    throw new AiInvalidResponseError('AI response field "plan.steps" must be a non-empty array.');
-  }
-  const steps = obj.steps.map((step, index): StructuredPlanStep => {
-    if (typeof step !== "object" || step === null) {
-      throw new AiInvalidResponseError(`AI response field "plan.steps[${index}]" must be an object.`);
-    }
-    const s = step as Record<string, unknown>;
-
-    let actionKind: TaskStepActionKind | null = null;
-    let actionParameters: Record<string, string> | null = null;
-    if (s.actionKind !== undefined && s.actionKind !== null) {
-      if (typeof s.actionKind !== "string") {
-        throw new AiInvalidResponseError(`AI response field "plan.steps[${index}].actionKind" must be a string.`);
-      }
-      const rawParameters =
-        typeof s.actionParameters === "object" && s.actionParameters !== null
-          ? (s.actionParameters as Record<string, unknown>)
-          : {};
-      try {
-        actionParameters = validateTaskStepActionParameters(s.actionKind, rawParameters);
-        actionKind = s.actionKind as TaskStepActionKind;
-      } catch (err) {
-        if (err instanceof TaskStepActionValidationError) {
-          throw new AiInvalidResponseError(`AI response field "plan.steps[${index}]": ${err.message}`);
-        }
-        throw err;
-      }
-    }
-
-    return {
-      description: requireString(s.description, `plan.steps[${index}].description`),
-      requiresApproval: typeof s.requiresApproval === "boolean" ? s.requiresApproval : false,
-      actionKind,
-      actionParameters,
-      expectedOutcome: typeof s.expectedOutcome === "string" && s.expectedOutcome.trim() ? s.expectedOutcome : null,
-    };
-  });
+  const steps = validateStepsArray(obj.steps, "plan.steps", { requireNonEmpty: true });
 
   return {
     title: requireString(obj.title, "plan.title"),
@@ -207,6 +279,11 @@ function validatePlan(value: unknown): StructuredPlan {
     requiredResources: requireStringArray(obj.requiredResources, "plan.requiredResources"),
     risks: requireStringArray(obj.risks, "plan.risks"),
     completionCriteria: requireString(obj.completionCriteria, "plan.completionCriteria"),
+    // Tolerate an omitted/malformed `assumptions` as "none declared"
+    // rather than failing the whole plan over it — unlike the other
+    // plan fields, a missing assumptions list is a (recoverable)
+    // transparency gap, not a structurally invalid plan.
+    assumptions: Array.isArray(obj.assumptions) ? obj.assumptions.filter((item): item is string => typeof item === "string") : [],
   };
 }
 
