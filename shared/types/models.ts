@@ -131,6 +131,16 @@ export interface Task {
   completionSummary: string | null;
   /** Sprint 8 completion intelligence: true only once NEXUS independently verified the requested outcome — never true merely because every step's action was issued. Meaningless before a terminal state. */
   fullyVerified: boolean;
+  /** Sprint 9: the concrete artifacts/outcomes the plan expects this workflow to produce (e.g. "update.txt saved to Desktop"). */
+  deliverables: string[];
+  /**
+   * Sprint 9 cross-application information transfer: the NAMES of
+   * values captured from the clipboard during this task (via
+   * CAPTURE_CLIPBOARD), never the values themselves — the raw content
+   * may have come from any application and is never sent to the
+   * renderer. Shown on the dashboard as "NEXUS captured: total, summary".
+   */
+  capturedDataKeys: string[];
   conversationId: string | null;
   createdAt: string;
   updatedAt: string;
@@ -165,6 +175,10 @@ export interface TaskStep {
   isReplanned: boolean;
   /** Sprint 8 observation: a short note on the desktop state NEXUS observed around this step (e.g. the active window title) — never a full screenshot. */
   observation: string | null;
+  /** Sprint 9: a short label grouping this step with others into one coordinated workflow stage, or null for an ungrouped/single-stage task. */
+  stage: string | null;
+  /** Sprint 9: the approved appId that must be focused before this step runs, or null when any active window is fine. */
+  requiredApp: string | null;
   createdAt: string;
   updatedAt: string;
 }

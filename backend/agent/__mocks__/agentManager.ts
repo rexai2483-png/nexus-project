@@ -32,6 +32,11 @@ const settledActions = new Map<string, AgentAction>();
 /** A real, lazily-created AgentSession row — created on demand so every fake action can satisfy AgentAction's real foreign key (and, for screen captures, so ScreenCapture.agentActionId can point at a real row too) without every test having to set one up itself. */
 let fakeSessionId: string | null = null;
 
+export interface FakeDirectoryEntry {
+  name: string;
+  type: "file" | "directory";
+}
+
 export interface FakeAgentScenario {
   /** The currently "focused" window title `app.getActiveWindow` and every screen capture report — tests mutate this to simulate the desktop changing. */
   activeWindowTitle: string | null;
@@ -39,12 +44,35 @@ export interface FakeAgentScenario {
   launchFailsFor: Set<string>;
   /** appIds `app.isRunning` reports as NOT running even after a "successful" launch — simulates "launched but never actually came up." */
   neverConfirmsRunningFor: Set<string>;
+  /**
+   * Sprint 9: lowercased title-hint substrings `app.activateWindow` can
+   * never find a matching window for — simulates "this application
+   * looks like it's running, but NEXUS cannot bring it to the
+   * foreground" (e.g. a crashed/unresponsive window).
+   */
+  activateWindowFailsFor: Set<string>;
+  /** Sprint 9: the real (fake) OS clipboard's current text content — read/written by clipboard.readText/writeText exactly like the real nut-js clipboard. */
+  clipboardText: string;
+  /**
+   * Sprint 9: a tiny in-memory stand-in for the sandboxed workspace
+   * filesystem, keyed by directory path ("" = root) — fs.listDirectory
+   * reads it, fs.moveFile mutates it. Deliberately not a real filesystem;
+   * the real sandboxing (`agent/paths.ts#resolveWorkspacePath`) is
+   * exercised by agent/actions/files.ts's own tests, not here.
+   */
+  directoryEntries: Map<string, FakeDirectoryEntry[]>;
+  /** Sprint 9: "from" paths whose fs.moveFile submission fails outright (e.g. the file doesn't actually exist). */
+  moveFileFailsFor: Set<string>;
 }
 
 export const __scenario: FakeAgentScenario = {
   activeWindowTitle: null,
   launchFailsFor: new Set(),
   neverConfirmsRunningFor: new Set(),
+  activateWindowFailsFor: new Set(),
+  clipboardText: "",
+  directoryEntries: new Map([["", []]]),
+  moveFileFailsFor: new Set(),
 };
 
 /** Resets both the scenario and the settled-action history — call from `beforeEach` so tests never leak state into each other. */
@@ -52,11 +80,21 @@ export function __reset(): void {
   __scenario.activeWindowTitle = null;
   __scenario.launchFailsFor = new Set();
   __scenario.neverConfirmsRunningFor = new Set();
+  __scenario.activateWindowFailsFor = new Set();
+  __scenario.clipboardText = "";
+  __scenario.directoryEntries = new Map([["", []]]);
+  __scenario.moveFileFailsFor = new Set();
   settledActions.clear();
   fakeSessionId = null;
   submitAction.mockClear();
   waitForActionSettlement.mockClear();
   decideApproval.mockClear();
+}
+
+function splitPath(relativePath: string): { dir: string; name: string } {
+  const idx = relativePath.lastIndexOf("/");
+  if (idx === -1) return { dir: "", name: relativePath };
+  return { dir: relativePath.slice(0, idx), name: relativePath.slice(idx + 1) };
 }
 
 async function ensureFakeSession(): Promise<string> {
@@ -132,6 +170,52 @@ async function submitActionImpl(
     }
     case "app.getActiveWindow":
       return succeeded(id, actionType, { title: __scenario.activeWindowTitle });
+    case "app.activateWindow": {
+      const titleHint = typeof parameters.titleHint === "string" ? parameters.titleHint : "";
+      const needle = titleHint.toLowerCase();
+      if (__scenario.activateWindowFailsFor.has(needle)) {
+        return succeeded(id, actionType, { activated: false, title: null });
+      }
+      __scenario.activeWindowTitle = titleHint;
+      return succeeded(id, actionType, { activated: true, title: titleHint });
+    }
+    case "clipboard.readText":
+      return succeeded(id, actionType, { text: __scenario.clipboardText });
+    case "clipboard.writeText": {
+      const text = typeof parameters.text === "string" ? parameters.text : "";
+      __scenario.clipboardText = text;
+      return succeeded(id, actionType, { written: true });
+    }
+    case "fs.listDirectory": {
+      const dirPath = typeof parameters.path === "string" ? parameters.path : "";
+      const entries = __scenario.directoryEntries.get(dirPath) ?? [];
+      return succeeded(id, actionType, { path: dirPath || ".", entries });
+    }
+    case "fs.moveFile": {
+      const from = typeof parameters.from === "string" ? parameters.from : "";
+      const to = typeof parameters.to === "string" ? parameters.to : "";
+      if (__scenario.moveFileFailsFor.has(from)) {
+        return failed(id, actionType, `Could not move "${from}" — it does not appear to exist.`);
+      }
+      const fromSplit = splitPath(from);
+      const toSplit = splitPath(to);
+      const fromEntries = __scenario.directoryEntries.get(fromSplit.dir) ?? [];
+      const moved = fromEntries.find((entry) => entry.name === fromSplit.name);
+      if (!moved) {
+        return failed(id, actionType, `Could not move "${from}" — it does not appear to exist.`);
+      }
+      __scenario.directoryEntries.set(
+        fromSplit.dir,
+        fromEntries.filter((entry) => entry.name !== fromSplit.name),
+      );
+      const toEntries = __scenario.directoryEntries.get(toSplit.dir) ?? [];
+      const overwritten = toEntries.some((entry) => entry.name === toSplit.name);
+      __scenario.directoryEntries.set(toSplit.dir, [
+        ...toEntries.filter((entry) => entry.name !== toSplit.name),
+        { name: toSplit.name, type: moved.type },
+      ]);
+      return succeeded(id, actionType, { from, to, overwritten });
+    }
     case "screen.captureActiveWindow":
     case "screen.captureScreenshot": {
       const capturedAt = nowIso();

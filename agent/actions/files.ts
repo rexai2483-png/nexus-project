@@ -69,3 +69,43 @@ registerAction("fs.createFile", async (parameters) => {
     overwritten: exists,
   };
 });
+
+/**
+ * Sprint 9's file-organization primitive. Both `from` and `to` are
+ * resolved through the same sandboxed `resolveWorkspacePath()` as every
+ * other file action here — this can never move a file into or out of
+ * the approved workspace. `fs.rename` is attempted first (atomic on the
+ * same filesystem); `EXDEV` (source/destination on different
+ * filesystems/mounts) falls back to a copy-then-delete so a move still
+ * succeeds inside the sandbox even if the OS placed the workspace across
+ * a mount boundary.
+ */
+registerAction("fs.moveFile", async (parameters) => {
+  const from = resolveWorkspacePath(parameters.from as string);
+  const to = resolveWorkspacePath(parameters.to as string);
+  const overwrite = parameters.overwrite === true;
+
+  const destExists = await fs
+    .stat(to)
+    .then(() => true)
+    .catch(() => false);
+  if (destExists && !overwrite) {
+    throw new Error(
+      `A file already exists at "${toDisplayPath(to)}". Resubmit with overwrite=true (requires approval) to replace it.`,
+    );
+  }
+
+  await fs.mkdir(path.dirname(to), { recursive: true });
+  try {
+    await fs.rename(from, to);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EXDEV") {
+      await fs.copyFile(from, to);
+      await fs.unlink(from);
+    } else {
+      throw err;
+    }
+  }
+
+  return { from: toDisplayPath(from), to: toDisplayPath(to), overwritten: destExists };
+});

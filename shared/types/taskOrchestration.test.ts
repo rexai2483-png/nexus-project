@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  substitutePlaceholders,
   summarizeTaskSteps,
   validateTaskStepActionParameters,
   TaskStepActionValidationError,
@@ -29,6 +30,50 @@ describe("validateTaskStepActionParameters", () => {
 
   it("rejects a non-string value for a declared field", () => {
     expect(() => validateTaskStepActionParameters("LAUNCH_APP", { appId: 123 })).toThrow(TaskStepActionValidationError);
+  });
+
+  it("accepts every Sprint 9 multi-application action kind with its declared parameters", () => {
+    expect(validateTaskStepActionParameters("ACTIVATE_APP", { appId: "notepad" })).toEqual({ appId: "notepad" });
+    expect(validateTaskStepActionParameters("CAPTURE_CLIPBOARD", { captureKey: "total" })).toEqual({ captureKey: "total" });
+    expect(validateTaskStepActionParameters("SET_CLIPBOARD", { text: "{{total}}" })).toEqual({ text: "{{total}}" });
+    expect(validateTaskStepActionParameters("LIST_DIRECTORY", {})).toEqual({});
+    expect(validateTaskStepActionParameters("LIST_DIRECTORY", { path: "Documents" })).toEqual({ path: "Documents" });
+    expect(validateTaskStepActionParameters("VERIFY_DIRECTORY_CONTAINS", { expectedEntryName: "report.pdf" })).toEqual({ expectedEntryName: "report.pdf" });
+    expect(validateTaskStepActionParameters("MOVE_FILE", { from: "a.txt", to: "b/a.txt" })).toEqual({ from: "a.txt", to: "b/a.txt" });
+  });
+
+  it("enforces MOVE_FILE.overwrite as a string enum", () => {
+    expect(() => validateTaskStepActionParameters("MOVE_FILE", { from: "a.txt", to: "b.txt", overwrite: "yes" })).toThrow(TaskStepActionValidationError);
+    expect(validateTaskStepActionParameters("MOVE_FILE", { from: "a.txt", to: "b.txt", overwrite: "true" })).toEqual({ from: "a.txt", to: "b.txt", overwrite: "true" });
+  });
+});
+
+describe("substitutePlaceholders — cross-application information transfer", () => {
+  it("substitutes every {{key}} reference with its captured value", () => {
+    const result = substitutePlaceholders("Grand total: {{total}}, from {{source}}.", { total: "$4,200", source: "Invoice.pdf" });
+    expect(result).toEqual({ ok: true, text: "Grand total: $4,200, from Invoice.pdf." });
+  });
+
+  it("passes through text with no placeholders unchanged", () => {
+    expect(substitutePlaceholders("No placeholders here.", {})).toEqual({ ok: true, text: "No placeholders here." });
+  });
+
+  it("fails closed — never fabricates — when a referenced key was never captured", () => {
+    const result = substitutePlaceholders("Total: {{total}}", {});
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error).toMatch(/never captured/);
+      expect(result.error).toMatch(/\{\{total\}\}/);
+    }
+  });
+
+  it("reports every missing key, not just the first", () => {
+    const result = substitutePlaceholders("{{a}} and {{b}}", {});
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error).toMatch(/\{\{a\}\}/);
+      expect(result.error).toMatch(/\{\{b\}\}/);
+    }
   });
 });
 

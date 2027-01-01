@@ -9,9 +9,11 @@ import * as taskService from "./taskService";
 import { createAiProvider } from "../ai/providerFactory";
 import { runReplanTurn, type ReplanContext, type ReplanStepContext } from "../ai/replanEngine";
 import { AGENT_ACTION_CATALOG, type AgentActionType } from "../../shared/types/agentActions";
+import { APPROVED_APPLICATIONS } from "../../shared/types/agentApprovedApps";
 import {
   REPLAN_ELIGIBLE_ACTION_KINDS,
   MAX_REPLAN_LIMIT,
+  substitutePlaceholders,
   summarizeTaskSteps,
   type TaskStepActionKind,
 } from "../../shared/types/taskOrchestration";
@@ -55,6 +57,36 @@ import type { VisionTarget } from "../../shared/types/visionActions";
  *    `completionSummary`/`fullyVerified` from the task's actual step
  *    outcomes (shared/types/taskOrchestration.ts#summarizeTaskSteps)
  *    instead of the dashboard only ever seeing a bare status.
+ *
+ * Sprint 9 adds multi-application workflow coordination on top, again
+ * entirely by reusing the pieces above — no new execution engine:
+ *  - `ensureRequiredAppActive` runs before `executeStep` whenever a
+ *    step declares `requiredApp` (set by the AI planner — see
+ *    buildSystemPrompt's "MULTI-APPLICATION WORKFLOWS" guidance) and
+ *    switches/launches that application via the same observe-then-act
+ *    pattern as `handleLaunchApp`, so NEXUS never assumes an application
+ *    is already focused just because an earlier stage launched it.
+ *  - `activateOrLaunchApp` is the shared primitive behind both that
+ *    check and the new explicit ACTIVATE_APP step kind: prefer
+ *    `app.activateWindow` (bring an already-open app forward) over
+ *    `app.launch` (always starts a fresh process) whenever possible.
+ *  - Cross-application information transfer: `handleCaptureClipboard`
+ *    reads the real OS clipboard and records it server-side under a
+ *    named key (`taskService.recordCapturedValue`) — never exposed to
+ *    the renderer, only the key names are (`Task.capturedDataKeys`).
+ *    `handleSetClipboard`, `handleTypeText`, and `handleSaveFileAs` all
+ *    resolve `{{key}}` references against that captured data via
+ *    `substitutePlaceholders`, which fails the step (never silently
+ *    guesses) if a referenced key was never captured.
+ *  - File-management workflow primitives: `handleListDirectory`,
+ *    `handleVerifyDirectoryContains`, and `handleMoveFile` are thin
+ *    wrappers over the existing sandboxed `fs.*` agent actions.
+ *  - A required-app activation failure is folded into the existing
+ *    UNEXPECTED_STATE/replan path via `StepOutcome`'s new
+ *    `forceReplanEligible` flag, so e.g. a TYPE_TEXT step whose
+ *    required application couldn't be brought to the foreground is
+ *    still eligible for adaptive replanning even though TYPE_TEXT
+ *    itself is deliberately not in `REPLAN_ELIGIBLE_ACTION_KINDS`.
  */
 
 const MAX_STEP_ATTEMPTS = 3;
@@ -73,6 +105,22 @@ const GRACEFULLY_PAUSABLE_ACTION_KINDS: ReadonlySet<TaskStepActionKind> = new Se
   "LAUNCH_APP",
   "TYPE_TEXT",
   "SEND_SHORTCUT",
+  // Sprint 9: ACTIVATE_APP mirrors LAUNCH_APP (its own underlying agent
+  // actions are all LOW-permission and never require approval in
+  // practice, but it's grouped the same way for consistency); MOVE_FILE,
+  // CAPTURE_CLIPBOARD, SET_CLIPBOARD, LIST_DIRECTORY, and
+  // VERIFY_DIRECTORY_CONTAINS are each exactly one underlying agent
+  // action, cleanly pausable/resumable the same way TYPE_TEXT/
+  // SEND_SHORTCUT are — none of them currently has a dynamic approval
+  // branch (see requiresApprovalForInvocation), but grouping them here
+  // means a future one wouldn't strand the task in an unrecoverable
+  // FAILED state.
+  "ACTIVATE_APP",
+  "MOVE_FILE",
+  "CAPTURE_CLIPBOARD",
+  "SET_CLIPBOARD",
+  "LIST_DIRECTORY",
+  "VERIFY_DIRECTORY_CONTAINS",
 ]);
 
 /** Action kinds safe to retry automatically: nothing they do can be
@@ -80,7 +128,16 @@ const GRACEFULLY_PAUSABLE_ACTION_KINDS: ReadonlySet<TaskStepActionKind> = new Se
  * window; re-checking the screen never changes anything). Mirrors the
  * same conservative judgment shared/types/visionActions.ts already
  * applies to moveMouse/scroll. */
-const RETRYABLE_ACTION_KINDS: ReadonlySet<TaskStepActionKind> = new Set(["LAUNCH_APP", "VERIFY_SCREEN_CONTAINS"]);
+const RETRYABLE_ACTION_KINDS: ReadonlySet<TaskStepActionKind> = new Set([
+  "LAUNCH_APP",
+  "VERIFY_SCREEN_CONTAINS",
+  // Sprint 9: ACTIVATE_APP is the multi-application equivalent of
+  // LAUNCH_APP; LIST_DIRECTORY/VERIFY_DIRECTORY_CONTAINS are read-only,
+  // same reasoning as VERIFY_SCREEN_CONTAINS.
+  "ACTIVATE_APP",
+  "LIST_DIRECTORY",
+  "VERIFY_DIRECTORY_CONTAINS",
+]);
 
 /** Window titles that look like an error dialog or a stuck/unresponsive
  * window rather than the application that was actually launched — a
@@ -93,7 +150,7 @@ const UNEXPECTED_DIALOG_PATTERN = /error|not responding|exception|access\s*denie
 type StepOutcome =
   | { kind: "COMPLETED"; detail: string; observation?: string | null }
   | { kind: "FAILED"; detail: string; retryable: boolean; observation?: string | null }
-  | { kind: "UNEXPECTED_STATE"; detail: string; observation?: string | null }
+  | { kind: "UNEXPECTED_STATE"; detail: string; observation?: string | null; forceReplanEligible?: boolean }
   | { kind: "AWAITING_APPROVAL"; blockingActionId: string };
 
 interface TaskStepRow {
@@ -111,6 +168,14 @@ interface TaskStepRow {
   attemptCount: number;
   lastError: string | null;
   pendingAgentActionId: string | null;
+  /** Sprint 9: which workflow stage/required application this step belongs to — see shared/types/models.ts#TaskStep. */
+  stage?: string | null;
+  requiredApp?: string | null;
+}
+
+/** Looks up an approved application's display label by id — the same catalog `app.launch`/`app.activateWindow` validate against, imported here only to build human-readable messages (never to decide what's allowed; agentManager/agent still enforce that independently). */
+function approvedAppLabel(appId: string): string {
+  return APPROVED_APPLICATIONS.find((app) => app.id === appId)?.label ?? appId;
 }
 
 /** Tasks currently being driven by a background loop in THIS process — guards against starting the same task's loop twice concurrently. */
@@ -290,8 +355,121 @@ async function handleLaunchApp(step: TaskStepRow): Promise<StepOutcome> {
   return { kind: "COMPLETED", detail: `"${appId}" was launched and is confirmed running.`, observation };
 }
 
+/**
+ * Sprint 9's shared "make this application the active one" primitive,
+ * deliberately separate from `handleLaunchApp` above rather than a
+ * refactor of it (that function is already tested and used by the
+ * explicit LAUNCH_APP step kind) — but following the same
+ * observe-before-assuming discipline: never report success just
+ * because a launch/activate command was issued.
+ *
+ * Order of attempts, cheapest/least-disruptive first:
+ *  1. Already focused? (the active window title already matches this
+ *     app's label) — nothing to do.
+ *  2. Running but not focused? Bring it forward with
+ *     `app.activateWindow` — this is what makes ACTIVATE_APP different
+ *     from LAUNCH_APP: it never starts a second process.
+ *  3. Not running at all? Fall back to `app.launch`, same confirmation
+ *     check `handleLaunchApp` uses.
+ */
+async function activateOrLaunchApp(appId: string): Promise<{ ok: boolean; detail: string; observation: string }> {
+  const label = approvedAppLabel(appId);
+  const before = await observeActiveWindowTitle();
+
+  if (before && before.toLowerCase().includes(label.toLowerCase())) {
+    return { ok: true, detail: `"${label}" is already the active application.`, observation: `Active window: ${before}.` };
+  }
+
+  const runningCheck = await submitAndSettle("app.isRunning", { appId });
+  const isRunning =
+    runningCheck.succeeded &&
+    typeof runningCheck.data === "object" &&
+    runningCheck.data !== null &&
+    (runningCheck.data as Record<string, unknown>).isRunning === true;
+
+  if (isRunning) {
+    const activate = await submitAndSettle("app.activateWindow", { titleHint: label });
+    const activated =
+      activate.succeeded &&
+      typeof activate.data === "object" &&
+      activate.data !== null &&
+      (activate.data as Record<string, unknown>).activated === true;
+    const after = await observeActiveWindowTitle();
+    const observation = `Active window before: ${before ?? "unknown"} → after activating "${label}": ${after ?? "unknown"}.`;
+    if (activated && after && after.toLowerCase().includes(label.toLowerCase())) {
+      return { ok: true, detail: `"${label}" was already running and is now the active window.`, observation };
+    }
+    return {
+      ok: false,
+      detail: `"${label}" appears to be running, but NEXUS could not bring it to the foreground (active window is now "${after ?? "unknown"}").`,
+      observation,
+    };
+  }
+
+  const launch = await submitAndSettle("app.launch", { appId });
+  if (!launch.succeeded) {
+    return { ok: false, detail: launch.errorMessage ?? `Could not launch "${label}".`, observation: `Active window before attempting to launch "${label}": ${before ?? "unknown"}.` };
+  }
+  const confirmRunning = await submitAndSettle("app.isRunning", { appId });
+  const nowRunning =
+    confirmRunning.succeeded &&
+    typeof confirmRunning.data === "object" &&
+    confirmRunning.data !== null &&
+    (confirmRunning.data as Record<string, unknown>).isRunning === true;
+  const after = await observeActiveWindowTitle();
+  const observation = `Active window before: ${before ?? "unknown"} → after launching "${label}": ${after ?? "unknown"}.`;
+  if (!nowRunning) {
+    return { ok: false, detail: `"${label}" was launched, but NEXUS could not confirm it is running.`, observation };
+  }
+  if (after && UNEXPECTED_DIALOG_PATTERN.test(after)) {
+    return {
+      ok: false,
+      detail: `"${label}" launched, but the active window ("${after}") looks like an unexpected dialog or error rather than the application itself.`,
+      observation,
+    };
+  }
+  return { ok: true, detail: `"${label}" was not yet running, so NEXUS launched it and confirmed it is now active.`, observation };
+}
+
+/** The explicit ACTIVATE_APP step kind — a normal, retryable-on-failure step, as opposed to `ensureRequiredAppActive` below which is a pre-check NEXUS runs on NEXUS's own initiative before any step that declares `requiredApp`. */
+async function handleActivateApp(step: TaskStepRow): Promise<StepOutcome> {
+  const appId = readStringParam(step.actionParameters, "appId");
+  const result = await activateOrLaunchApp(appId);
+  if (result.ok) return { kind: "COMPLETED", detail: result.detail, observation: result.observation };
+  return { kind: "FAILED", detail: result.detail, retryable: true, observation: result.observation };
+}
+
+/**
+ * Sprint 9's application-context-management gate: called from
+ * `executeTaskLoop` right before `executeStep` whenever the next step
+ * declares `requiredApp`. Returns `null` to mean "proceed, the right
+ * application is focused" and a `StepOutcome` to short-circuit
+ * `executeStep` entirely when it isn't (and couldn't be made so). This
+ * is the concrete enforcement of "never assume an app opened just
+ * because a launch command was issued, and switch automatically when
+ * the workflow's next operation needs a different application" —
+ * without the AI planner having to insert an explicit ACTIVATE_APP step
+ * before every single app-specific action.
+ */
+async function ensureRequiredAppActive(appId: string): Promise<StepOutcome | null> {
+  const result = await activateOrLaunchApp(appId);
+  if (result.ok) return null;
+  return {
+    kind: "UNEXPECTED_STATE",
+    detail: `This step needs "${approvedAppLabel(appId)}" focused, but NEXUS could not make that so: ${result.detail}`,
+    observation: result.observation,
+    forceReplanEligible: true,
+  };
+}
+
 async function handleTypeText(step: TaskStepRow): Promise<StepOutcome> {
-  const text = readStringParam(step.actionParameters, "text");
+  const rawText = readStringParam(step.actionParameters, "text");
+  const captured = await taskService.getCapturedData(step.taskId);
+  const substituted = substitutePlaceholders(rawText, captured);
+  if (!substituted.ok) {
+    return { kind: "FAILED", detail: `Could not type this text: ${substituted.error}`, retryable: false };
+  }
+  const text = substituted.text;
   const outcome = await submitAndSettle("input.typeText", { text });
   if (outcome.awaitingApproval) return { kind: "AWAITING_APPROVAL", blockingActionId: outcome.id };
   if (!outcome.succeeded) return toFailure(outcome, false, "Could not type the text.");
@@ -315,7 +493,13 @@ async function handleSendShortcut(step: TaskStepRow): Promise<StepOutcome> {
  * reported as a failed attempt rather than a resumable pause.
  */
 async function handleSaveFileAs(step: TaskStepRow): Promise<StepOutcome> {
-  const fileName = readStringParam(step.actionParameters, "fileName");
+  const rawFileName = readStringParam(step.actionParameters, "fileName");
+  const captured = await taskService.getCapturedData(step.taskId);
+  const substituted = substitutePlaceholders(rawFileName, captured);
+  if (!substituted.ok) {
+    return { kind: "FAILED", detail: `Could not save this file: ${substituted.error}`, retryable: false };
+  }
+  const fileName = substituted.text;
   const location = readStringParam(step.actionParameters, "location") || "Desktop";
   const fullPath = `%USERPROFILE%\\${location}\\${fileName}`;
 
@@ -392,10 +576,115 @@ async function handleVerifyScreenContains(step: TaskStepRow): Promise<StepOutcom
   return { kind: "FAILED", detail: verified.detail, retryable: true };
 }
 
+/**
+ * Sprint 9 cross-application information transfer, the capture side:
+ * reads the real OS clipboard (populated by a prior copy — typically a
+ * SEND_SHORTCUT "copy" step) and records it server-side under
+ * `captureKey` via `taskService.recordCapturedValue`. Fails rather than
+ * recording an empty value, since a silent empty capture would later
+ * surface as a confusingly blank `{{key}}` substitution instead of a
+ * clear error at the point something actually went wrong. The detail
+ * message deliberately never includes the captured text itself — only
+ * its length and key name — the same "never expose sensitive content in
+ * logs" discipline the rest of this module already follows for
+ * typed/screen text.
+ */
+async function handleCaptureClipboard(step: TaskStepRow): Promise<StepOutcome> {
+  const captureKey = readStringParam(step.actionParameters, "captureKey");
+  const outcome = await submitAndSettle("clipboard.readText", {});
+  if (outcome.awaitingApproval) return { kind: "AWAITING_APPROVAL", blockingActionId: outcome.id };
+  if (!outcome.succeeded) return toFailure(outcome, true, "Could not read the clipboard.");
+  const text = typeof outcome.data === "object" && outcome.data !== null ? (outcome.data as Record<string, unknown>).text : null;
+  if (typeof text !== "string" || text.length === 0) {
+    return { kind: "FAILED", detail: "The clipboard is empty — nothing to capture. Copy the intended content first.", retryable: false };
+  }
+  await taskService.recordCapturedValue(step.taskId, captureKey, text);
+  return { kind: "COMPLETED", detail: `Captured ${text.length} character(s) from the clipboard as "${captureKey}".` };
+}
+
+/**
+ * The transfer side: stages text on the real clipboard ahead of a
+ * SEND_SHORTCUT "paste" — used when NEXUS is composing content itself
+ * from previously captured information rather than literally copying a
+ * live selection. Resolves `{{key}}` references the same way
+ * `handleTypeText`/`handleSaveFileAs` do, with the same fail-closed
+ * behavior on a missing key.
+ */
+async function handleSetClipboard(step: TaskStepRow): Promise<StepOutcome> {
+  const rawText = readStringParam(step.actionParameters, "text");
+  const captured = await taskService.getCapturedData(step.taskId);
+  const substituted = substitutePlaceholders(rawText, captured);
+  if (!substituted.ok) {
+    return { kind: "FAILED", detail: `Could not set the clipboard: ${substituted.error}`, retryable: false };
+  }
+  const outcome = await submitAndSettle("clipboard.writeText", { text: substituted.text });
+  if (outcome.awaitingApproval) return { kind: "AWAITING_APPROVAL", blockingActionId: outcome.id };
+  if (!outcome.succeeded) return toFailure(outcome, true, "Could not set the clipboard.");
+  return { kind: "COMPLETED", detail: `Set the clipboard to ${substituted.text.length} character(s).` };
+}
+
+interface DirectoryEntry {
+  name: string;
+  type: string;
+}
+
+function readDirectoryEntries(data: unknown): DirectoryEntry[] {
+  if (typeof data !== "object" || data === null) return [];
+  const entries = (data as Record<string, unknown>).entries;
+  if (!Array.isArray(entries)) return [];
+  return entries.filter(
+    (entry): entry is DirectoryEntry => typeof entry === "object" && entry !== null && typeof (entry as DirectoryEntry).name === "string",
+  );
+}
+
+/** The file-management-workflow "see what's there" step — a thin wrapper over the existing sandboxed `fs.listDirectory` agent action. */
+async function handleListDirectory(step: TaskStepRow): Promise<StepOutcome> {
+  const dirPath = readStringParam(step.actionParameters, "path");
+  const outcome = await submitAndSettle("fs.listDirectory", dirPath ? { path: dirPath } : {});
+  if (outcome.awaitingApproval) return { kind: "AWAITING_APPROVAL", blockingActionId: outcome.id };
+  if (!outcome.succeeded) return toFailure(outcome, true, "Could not list this directory.");
+  const entries = readDirectoryEntries(outcome.data);
+  const summary = entries.length === 0 ? "(empty)" : entries.map((entry) => `${entry.name} (${entry.type})`).join(", ");
+  return { kind: "COMPLETED", detail: `Directory "${dirPath || "."}" contains: ${summary}` };
+}
+
+/** The filesystem-domain equivalent of VERIFY_SCREEN_CONTAINS — a deterministic, disk-based check rather than a screen capture, for verifying a file-organization outcome. */
+async function handleVerifyDirectoryContains(step: TaskStepRow): Promise<StepOutcome> {
+  const dirPath = readStringParam(step.actionParameters, "path");
+  const expectedEntryName = readStringParam(step.actionParameters, "expectedEntryName");
+  const outcome = await submitAndSettle("fs.listDirectory", dirPath ? { path: dirPath } : {});
+  if (outcome.awaitingApproval) return { kind: "AWAITING_APPROVAL", blockingActionId: outcome.id };
+  if (!outcome.succeeded) return toFailure(outcome, true, "Could not verify this directory's contents.");
+  const entries = readDirectoryEntries(outcome.data);
+  const needle = expectedEntryName.trim().toLowerCase();
+  const match = entries.find((entry) => entry.name.toLowerCase().includes(needle));
+  if (match) {
+    return { kind: "COMPLETED", detail: `Found "${match.name}" in "${dirPath || "."}" — matches "${expectedEntryName}".` };
+  }
+  return {
+    kind: "FAILED",
+    detail: `"${dirPath || "."}" does not contain anything matching "${expectedEntryName}" (found: ${entries.map((e) => e.name).join(", ") || "nothing"}).`,
+    retryable: true,
+  };
+}
+
+/** The file-organization primitive — moves/renames a file inside the approved workspace via the existing sandboxed `fs.moveFile` agent action. Overwriting an existing destination always requires approval (enforced by `requiresApprovalForInvocation`, not re-implemented here). */
+async function handleMoveFile(step: TaskStepRow): Promise<StepOutcome> {
+  const from = readStringParam(step.actionParameters, "from");
+  const to = readStringParam(step.actionParameters, "to");
+  const overwrite = readStringParam(step.actionParameters, "overwrite") === "true";
+  const outcome = await submitAndSettle("fs.moveFile", { from, to, overwrite });
+  if (outcome.awaitingApproval) return { kind: "AWAITING_APPROVAL", blockingActionId: outcome.id };
+  if (!outcome.succeeded) return toFailure(outcome, false, `Could not move "${from}" to "${to}".`);
+  return { kind: "COMPLETED", detail: `Moved "${from}" to "${to}".` };
+}
+
 async function executeStep(step: TaskStepRow): Promise<StepOutcome> {
   switch (step.actionKind as TaskStepActionKind) {
     case "LAUNCH_APP":
       return handleLaunchApp(step);
+    case "ACTIVATE_APP":
+      return handleActivateApp(step);
     case "TYPE_TEXT":
       return handleTypeText(step);
     case "SEND_SHORTCUT":
@@ -406,6 +695,16 @@ async function executeStep(step: TaskStepRow): Promise<StepOutcome> {
       return handleVisionClick(step);
     case "VERIFY_SCREEN_CONTAINS":
       return handleVerifyScreenContains(step);
+    case "CAPTURE_CLIPBOARD":
+      return handleCaptureClipboard(step);
+    case "SET_CLIPBOARD":
+      return handleSetClipboard(step);
+    case "LIST_DIRECTORY":
+      return handleListDirectory(step);
+    case "VERIFY_DIRECTORY_CONTAINS":
+      return handleVerifyDirectoryContains(step);
+    case "MOVE_FILE":
+      return handleMoveFile(step);
     default:
       return { kind: "FAILED", detail: `"${step.actionKind}" is not a supported action.`, retryable: false };
   }
@@ -473,10 +772,25 @@ function isSameAsFailedAction(
  * unavailable/failed, no safe alternative) so the caller falls back to
  * its own ordinary FAILED handling — this function never marks the task
  * itself as failed.
+ *
+ * `options.forceEligible` (Sprint 9) bypasses the
+ * `REPLAN_ELIGIBLE_ACTION_KINDS` gate — used only for a step that failed
+ * because its REQUIRED APPLICATION couldn't be brought to the
+ * foreground (`ensureRequiredAppActive`), which is a multi-application
+ * context problem rather than a property of the step's own action kind;
+ * a TYPE_TEXT step blocked on a missing application is just as
+ * replan-worthy as a LAUNCH_APP step that failed outright, even though
+ * TYPE_TEXT itself is deliberately not in the normal eligible set.
  */
-async function attemptReplan(taskId: string, failedStep: TaskStepRow, failureDetail: string): Promise<{ handled: boolean }> {
+async function attemptReplan(
+  taskId: string,
+  failedStep: TaskStepRow,
+  failureDetail: string,
+  options: { forceEligible?: boolean } = {},
+): Promise<{ handled: boolean }> {
   const actionKind = failedStep.actionKind as TaskStepActionKind | null;
-  if (!actionKind || !REPLAN_ELIGIBLE_ACTION_KINDS.has(actionKind)) {
+  const eligible = options.forceEligible === true || (actionKind !== null && REPLAN_ELIGIBLE_ACTION_KINDS.has(actionKind));
+  if (!eligible) {
     return { handled: false };
   }
 
@@ -692,7 +1006,12 @@ async function executeTaskLoop(taskId: string): Promise<void> {
       const attemptNumber = nextStep.attemptCount + 1;
       await prisma.taskStep.update({ where: { id: nextStep.id }, data: { status: "RUNNING", attemptCount: attemptNumber } });
 
-      const outcome = await executeStep(nextStep);
+      // Sprint 9 application-context-management gate: before running a
+      // step that declares a required application, confirm (and if
+      // needed, switch/launch to) that application — never assume it's
+      // already focused just because an earlier stage launched it.
+      const contextCheck = nextStep.requiredApp ? await ensureRequiredAppActive(nextStep.requiredApp) : null;
+      const outcome = contextCheck ?? (await executeStep(nextStep));
 
       if (outcome.kind === "AWAITING_APPROVAL") {
         const actionKind = nextStep.actionKind as TaskStepActionKind;
@@ -734,7 +1053,7 @@ async function executeTaskLoop(taskId: string): Promise<void> {
           source: "TASK",
           message: `Step ${nextStep.order} of "${task.title}" observed an unexpected screen state: ${outcome.detail}`,
         });
-        const replan = await attemptReplan(taskId, nextStep, outcome.detail);
+        const replan = await attemptReplan(taskId, nextStep, outcome.detail, { forceEligible: outcome.forceReplanEligible === true });
         if (replan.handled) continue;
         await markTaskStatus(taskId, "FAILED", `Step ${nextStep.order} ("${nextStep.description}") failed: ${outcome.detail}`);
         await activityService.recordSystemEvent({ type: "ERROR", source: "TASK", message: `Task "${task.title}" failed at step ${nextStep.order}: ${outcome.detail}` });

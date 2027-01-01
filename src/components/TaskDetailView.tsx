@@ -29,6 +29,19 @@ export function TaskDetailView({ task, onRun, onCancel, actionPending, actionErr
   const canCancel = task.status === "RUNNING" || task.status === "PAUSED";
   const runLabel = task.status === "PENDING" ? "Start execution" : task.status === "PAUSED" ? "Resume" : "Run again";
 
+  // Sprint 9 multi-application workflow overview: the step the
+  // orchestrator would act on (or is acting on) next — the same
+  // "first non-terminal step" rule taskOrchestratorService.ts's
+  // executeTaskLoop uses — gives the dashboard a real "what is NEXUS
+  // doing right now" answer instead of just a bare task status.
+  const currentStep = task.steps.find((s) => s.status !== "COMPLETED" && s.status !== "SKIPPED");
+  const completedStepCount = task.steps.filter((s) => s.status === "COMPLETED").length;
+  const isActive = task.status === "RUNNING" || task.status === "PAUSED";
+  // Distinct stage labels in plan order, for the "stages" progress list —
+  // a stage counts as done once every one of its steps has completed.
+  const stages = Array.from(new Set(task.steps.map((s) => s.stage).filter((s): s is string => Boolean(s))));
+  const stageDone = (stageLabel: string) => task.steps.filter((s) => s.stage === stageLabel).every((s) => s.status === "COMPLETED");
+
   return (
     <div>
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -78,6 +91,44 @@ export function TaskDetailView({ task, onRun, onCancel, actionPending, actionErr
       </div>
 
       {actionError ? <p className="mt-2 text-xs text-nexus-danger">{actionError}</p> : null}
+
+      {/* Sprint 9: minimal multi-application workflow overview — overall
+          progress, the current stage/application, and which stages are
+          outstanding. Only shown while there's something active/upcoming
+          to report; terminal states already get their own completion
+          summary below. */}
+      {isActive && (currentStep || stages.length > 0) ? (
+        <div className="mt-4 rounded-md border border-nexus-border bg-nexus-bg p-3 text-sm">
+          <p className="text-[11px] uppercase tracking-wide text-nexus-text-faint">
+            Workflow progress · {completedStepCount}/{task.steps.length} steps
+          </p>
+          {currentStep ? (
+            <p className="mt-1 text-nexus-text-muted">
+              {task.status === "PAUSED" ? "Waiting to continue: " : "Working on: "}
+              {currentStep.stage ? <span className="text-nexus-text">{currentStep.stage}</span> : currentStep.description}
+              {currentStep.requiredApp ? <span className="text-nexus-text-faint"> · application: {currentStep.requiredApp}</span> : null}
+            </p>
+          ) : null}
+          {stages.length > 0 ? (
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {stages.map((stageLabel) => (
+                <span
+                  key={stageLabel}
+                  className={[
+                    "rounded border px-2 py-0.5 text-[11px]",
+                    stageDone(stageLabel)
+                      ? "border-nexus-accent/40 text-nexus-accent"
+                      : "border-nexus-border text-nexus-text-faint",
+                  ].join(" ")}
+                >
+                  {stageDone(stageLabel) ? "✓ " : ""}
+                  {stageLabel}
+                </span>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {task.status === "FAILED" && task.lastError ? (
         <div className="mt-4 rounded-md border border-nexus-danger/40 bg-nexus-danger/10 p-3">
@@ -155,6 +206,25 @@ export function TaskDetailView({ task, onRun, onCancel, actionPending, actionErr
         </div>
       ) : null}
 
+      {/* Sprint 9 cross-application information transfer: only the NAMES
+          of values NEXUS copied between applications are ever shown here
+          — never the actual content (see Task.capturedDataKeys's doc
+          comment in shared/types/models.ts). */}
+      {task.capturedDataKeys.length > 0 ? (
+        <div className="mt-4 rounded-md border border-nexus-border bg-nexus-bg p-3">
+          <p className="text-[11px] uppercase tracking-wide text-nexus-text-faint">
+            Information NEXUS carried between applications
+          </p>
+          <div className="mt-1 flex flex-wrap gap-1.5">
+            {task.capturedDataKeys.map((key) => (
+              <span key={key} className="rounded border border-nexus-border px-2 py-0.5 text-xs text-nexus-text-muted">
+                {key}
+              </span>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
       <div className="mt-5">
         <p className="mb-2 text-xs font-medium uppercase tracking-wide text-nexus-text-faint">
           Proposed steps · {task.steps.length}
@@ -182,11 +252,17 @@ export function TaskDetailView({ task, onRun, onCancel, actionPending, actionErr
                       Needs approval
                     </span>
                   ) : null}
+                  {step.stage ? (
+                    <span className="rounded border border-nexus-border px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-nexus-text-faint">
+                      {step.stage}
+                    </span>
+                  ) : null}
                 </div>
               </div>
-              {step.actionKind || step.expectedOutcome || step.attemptCount > 0 || step.lastError || step.observation || step.alternativeActionKind ? (
+              {step.actionKind || step.expectedOutcome || step.attemptCount > 0 || step.lastError || step.observation || step.alternativeActionKind || step.requiredApp ? (
                 <div className="mt-2 ml-5 space-y-1 border-l border-nexus-border pl-3 text-[11px] text-nexus-text-faint">
                   {step.actionKind ? <p>Action: {step.actionKind}</p> : <p>No executable action — informational only.</p>}
+                  {step.requiredApp ? <p>Requires application: {step.requiredApp}</p> : null}
                   {step.expectedOutcome ? <p>Expected: {step.expectedOutcome}</p> : null}
                   {step.alternativeActionKind ? <p>Pre-approved fallback: {step.alternativeActionKind}</p> : null}
                   {step.observation ? <p>Observed: {step.observation}</p> : null}
@@ -265,6 +341,19 @@ export function TaskDetailView({ task, onRun, onCancel, actionPending, actionErr
             Completion criteria
           </p>
           <p className="text-sm text-nexus-text-muted">{task.completionCriteria}</p>
+        </div>
+      ) : null}
+
+      {task.deliverables.length > 0 ? (
+        <div className="mt-5">
+          <p className="mb-2 text-xs font-medium uppercase tracking-wide text-nexus-text-faint">
+            {task.status === "COMPLETED" ? "Deliverables" : "Expected deliverables"}
+          </p>
+          <ul className="list-inside list-disc space-y-1 text-sm text-nexus-text-muted">
+            {task.deliverables.map((deliverable) => (
+              <li key={deliverable}>{deliverable}</li>
+            ))}
+          </ul>
         </div>
       ) : null}
     </div>

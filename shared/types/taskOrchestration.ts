@@ -15,15 +15,37 @@
  * planner is allowed to propose — "do not invent unsupported actions."
  * Both the AI-response validator (backend/ai/schema.ts) and the
  * orchestrator import this one list, so the two can never drift apart.
+ *
+ * Sprint 9 adds six kinds for coordinating a workflow across MULTIPLE
+ * applications, all compiling down to the exact same kind of existing,
+ * approval-gated agent action as everything above:
+ *  - ACTIVATE_APP: bring an already-open app forward, or launch it if
+ *    it isn't running yet — the "switch application" primitive a
+ *    multi-stage workflow needs between stages, as opposed to LAUNCH_APP
+ *    always starting a fresh process.
+ *  - CAPTURE_CLIPBOARD / SET_CLIPBOARD: the cross-application
+ *    information-transfer mechanism — the real OS clipboard, the same
+ *    one a human uses with Ctrl+C/Ctrl+V — plus a named, task-scoped
+ *    capture so NEXUS tracks exactly what was transferred instead of
+ *    assuming it.
+ *  - LIST_DIRECTORY / VERIFY_DIRECTORY_CONTAINS / MOVE_FILE: the
+ *    file-management-workflow primitives, backed by the same sandboxed
+ *    workspace-root file actions Sprint 1/2 already registered.
  */
 
 export type TaskStepActionKind =
   | "LAUNCH_APP"
+  | "ACTIVATE_APP"
   | "TYPE_TEXT"
   | "SEND_SHORTCUT"
   | "SAVE_FILE_AS"
   | "VISION_CLICK"
-  | "VERIFY_SCREEN_CONTAINS";
+  | "VERIFY_SCREEN_CONTAINS"
+  | "CAPTURE_CLIPBOARD"
+  | "SET_CLIPBOARD"
+  | "LIST_DIRECTORY"
+  | "VERIFY_DIRECTORY_CONTAINS"
+  | "MOVE_FILE";
 
 export type TaskStepActionParamFieldType = "string";
 
@@ -101,6 +123,60 @@ export const TASK_STEP_ACTION_CATALOG: Record<TaskStepActionKind, TaskStepAction
       "expected text — the mechanism for 'confirm that X is visible/true' steps.",
     params: [{ name: "expectedText", type: "string", required: true, description: "Text that should be visible on screen if this step's outcome is true." }],
   },
+  ACTIVATE_APP: {
+    kind: "ACTIVATE_APP",
+    label: "Switch to application",
+    description:
+      "Brings an approved application to the foreground if it's already running, or launches it if it isn't — the " +
+      "right action for moving a multi-stage workflow's focus to a different application, as opposed to LAUNCH_APP " +
+      "which always starts a fresh process even if one is already open.",
+    params: [{ name: "appId", type: "string", required: true, description: 'Approved application id, e.g. "notepad".' }],
+  },
+  CAPTURE_CLIPBOARD: {
+    kind: "CAPTURE_CLIPBOARD",
+    label: "Capture clipboard",
+    description:
+      "Reads the current clipboard content (after a prior copy, e.g. SEND_SHORTCUT 'copy') and stores it under a " +
+      "named key for this task — the mechanism for 'remember exactly what was just copied' so a later step can " +
+      "reference it with {{key}} instead of NEXUS guessing its content. Fails if the clipboard is empty.",
+    params: [{ name: "captureKey", type: "string", required: true, description: 'Short name to store this value under, e.g. "total" or "summary".' }],
+  },
+  SET_CLIPBOARD: {
+    kind: "SET_CLIPBOARD",
+    label: "Set clipboard",
+    description:
+      "Replaces the clipboard with the given text before a paste (SEND_SHORTCUT 'paste') — may reference a " +
+      "previously captured value with {{key}} the same way TYPE_TEXT can.",
+    params: [{ name: "text", type: "string", required: true, description: "The exact text to place on the clipboard, optionally containing {{captureKey}} references." }],
+  },
+  LIST_DIRECTORY: {
+    kind: "LIST_DIRECTORY",
+    label: "List directory",
+    description: "Lists the contents of a directory inside the approved workspace — the 'see what's there' step of a file-management workflow.",
+    params: [{ name: "path", type: "string", required: false, description: "Path relative to the approved workspace root (default: root)." }],
+  },
+  VERIFY_DIRECTORY_CONTAINS: {
+    kind: "VERIFY_DIRECTORY_CONTAINS",
+    label: "Verify directory contains",
+    description:
+      "Lists a directory inside the approved workspace and checks whether an entry matching the given name is " +
+      "present — the filesystem-domain equivalent of VERIFY_SCREEN_CONTAINS, for verifying a file-organization " +
+      "outcome deterministically rather than via a screen capture.",
+    params: [
+      { name: "path", type: "string", required: false, description: "Path relative to the approved workspace root (default: root)." },
+      { name: "expectedEntryName", type: "string", required: true, description: "File or folder name (or substring) that should be present if this step's outcome is true." },
+    ],
+  },
+  MOVE_FILE: {
+    kind: "MOVE_FILE",
+    label: "Move/rename file",
+    description: "Moves or renames a file inside the approved workspace. Overwriting an existing file at the destination always requires approval.",
+    params: [
+      { name: "from", type: "string", required: true, description: "Source path relative to the approved workspace root." },
+      { name: "to", type: "string", required: true, description: "Destination path relative to the approved workspace root." },
+      { name: "overwrite", type: "string", required: false, description: "Set to \"true\" to replace an existing file at the destination (default: not set).", enumValues: ["true", "false"] },
+    ],
+  },
 };
 
 export const TASK_STEP_ACTION_KINDS: TaskStepActionKind[] = Object.keys(
@@ -133,6 +209,16 @@ export const REPLAN_ELIGIBLE_ACTION_KINDS: ReadonlySet<TaskStepActionKind> = new
   "LAUNCH_APP",
   "VISION_CLICK",
   "VERIFY_SCREEN_CONTAINS",
+  // Sprint 9: ACTIVATE_APP failing is the multi-application equivalent
+  // of LAUNCH_APP failing (the required app couldn't be brought up at
+  // all); LIST_DIRECTORY/VERIFY_DIRECTORY_CONTAINS are read-only, same
+  // reasoning as VERIFY_SCREEN_CONTAINS. MOVE_FILE, CAPTURE_CLIPBOARD,
+  // and SET_CLIPBOARD are deliberately excluded — a move is a real
+  // filesystem mutation, and "try a different app" has no meaning for
+  // a clipboard read/write.
+  "ACTIVATE_APP",
+  "LIST_DIRECTORY",
+  "VERIFY_DIRECTORY_CONTAINS",
 ]);
 
 export interface TaskStepSummary {
@@ -247,4 +333,43 @@ export function validateTaskStepActionParameters(
   }
 
   return result;
+}
+
+/** Matches a `{{key}}` reference to a value previously captured by a CAPTURE_CLIPBOARD step. Key names are restricted to the same conservative charset as every other short identifier in this file. */
+export const CAPTURED_VALUE_PLACEHOLDER_PATTERN = /\{\{\s*([a-zA-Z0-9_-]+)\s*\}\}/g;
+
+export type PlaceholderSubstitutionResult = { ok: true; text: string } | { ok: false; error: string };
+
+/**
+ * Sprint 9 cross-application information transfer: substitutes every
+ * `{{key}}` reference in `template` with the matching entry from
+ * `capturedData` (populated by a prior CAPTURE_CLIPBOARD step — see
+ * backend/services/taskOrchestratorService.ts). Pure and side-effect
+ * free so it's trivially unit-testable on its own.
+ *
+ * Deliberately fails closed: if ANY referenced key was never captured,
+ * this returns an error instead of a best-effort string — the concrete
+ * enforcement of "never fabricate missing information." A step that
+ * can't resolve its placeholders never runs with the literal `{{key}}`
+ * text, and never silently falls back to an empty string.
+ */
+export function substitutePlaceholders(template: string, capturedData: Record<string, string>): PlaceholderSubstitutionResult {
+  const missing: string[] = [];
+  const text = template.replace(CAPTURED_VALUE_PLACEHOLDER_PATTERN, (match, key: string) => {
+    if (Object.prototype.hasOwnProperty.call(capturedData, key)) {
+      return capturedData[key];
+    }
+    missing.push(key);
+    return match;
+  });
+
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      error: `References ${missing.map((key) => `{{${key}}}`).join(", ")} but NEXUS never captured ${
+        missing.length === 1 ? "that value" : "those values"
+      } — it will not fabricate missing information.`,
+    };
+  }
+  return { ok: true, text };
 }

@@ -3,11 +3,12 @@ import { AgentServer } from "./ipc/server";
 
 // Importing these registers their actions as a side effect (see each
 // module's call to registerAction()). This is the complete capability
-// set for Sprint 2 — nothing else can run.
+// set — nothing else can run.
 import "./actions/apps";
 import "./actions/screen";
 import "./actions/input";
 import "./actions/files";
+import "./actions/clipboard";
 
 /**
  * Standalone Windows Agent process entry point. Deliberately a plain

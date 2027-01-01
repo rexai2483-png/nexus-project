@@ -81,6 +81,43 @@ describe("validateStructuredResponse — objective understanding", () => {
     expect(result.intent).toBe("SENSITIVE");
   });
 
+  it("defaults deliverables to an empty array when the model omits it, the same way assumptions does", () => {
+    const plan = minimalPlan();
+    delete (plan as Record<string, unknown>).deliverables;
+    const result = validateStructuredResponse({ intent: "TASK", reply: "Here's the plan.", plan });
+    expect(result.plan?.deliverables).toEqual([]);
+  });
+
+  it("preserves explicit deliverables", () => {
+    const plan = minimalPlan({ deliverables: ["update.txt saved to Desktop"] });
+    const result = validateStructuredResponse({ intent: "TASK", reply: "Here's the plan.", plan });
+    expect(result.plan?.deliverables).toEqual(["update.txt saved to Desktop"]);
+  });
+
+  it("accepts a step's stage label and requiredApp (Sprint 9 multi-application workflow fields)", () => {
+    const plan = minimalPlan({
+      steps: [
+        { description: "Type into Notepad.", requiresApproval: false, actionKind: "TYPE_TEXT", actionParameters: { text: "hi" }, stage: "Write", requiredApp: "notepad" },
+      ],
+    });
+    const result = validateStructuredResponse({ intent: "TASK", reply: "Plan", plan });
+    expect(result.plan?.steps[0].stage).toBe("Write");
+    expect(result.plan?.steps[0].requiredApp).toBe("notepad");
+  });
+
+  it("defaults a step's stage/requiredApp to null when omitted", () => {
+    const result = validateStructuredResponse({ intent: "TASK", reply: "Plan", plan: minimalPlan() });
+    expect(result.plan?.steps[0].stage).toBeNull();
+    expect(result.plan?.steps[0].requiredApp).toBeNull();
+  });
+
+  it("rejects a requiredApp outside the approved applications catalog", () => {
+    const plan = minimalPlan({
+      steps: [{ description: "Type into something unapproved.", requiresApproval: false, requiredApp: "not-a-real-app" }],
+    });
+    expect(() => validateStructuredResponse({ intent: "TASK", reply: "Plan", plan })).toThrow(AiInvalidResponseError);
+  });
+
   it("supports a pre-declared alternativeActionKind fallback on a step", () => {
     const plan = minimalPlan({
       steps: [

@@ -6,7 +6,10 @@ import {
   validateTaskStepActionParameters,
   type TaskStepActionKind,
 } from "../../shared/types/taskOrchestration";
+import { APPROVED_APPLICATIONS } from "../../shared/types/agentApprovedApps";
 import type { AiResponseSchema } from "./types";
+
+const APPROVED_APP_IDS = APPROVED_APPLICATIONS.map((app) => app.id);
 
 /**
  * The single structured response every NEXUS conversation turn produces.
@@ -28,6 +31,15 @@ import type { AiResponseSchema } from "./types";
  * step-schema/validation this file builds is reused, unchanged, by
  * backend/ai/replanEngine.ts for mid-execution plan revisions — there is
  * exactly one vocabulary for "what a step can be," never two.
+ *
+ * Sprint 9 extends the same step shape with `stage` (a short label
+ * grouping steps into a coordinated workflow phase, e.g. "Extract the
+ * total" / "Compose the report") and `requiredApp` (which approved
+ * application must be focused before this step runs — the orchestrator
+ * checks and, if necessary, switches to it automatically; see
+ * taskOrchestratorService.ts#ensureRequiredAppActive). The plan itself
+ * gains `deliverables`: the concrete artifacts NEXUS expects to exist
+ * once the whole workflow finishes.
  */
 
 export const RESPOND_TOOL_NAME = "respond_to_user";
@@ -77,6 +89,23 @@ export function buildStepItemSchema(): Record<string, unknown> {
           "What should be true/visible on screen if this step actually succeeded — required for any step whose " +
           "outcome actually matters (not purely cosmetic), so it can be verified rather than assumed. Omit only for " +
           "a trivial step with nothing meaningful to verify.",
+      },
+      stage: {
+        type: "string",
+        description:
+          "A short label grouping this step with others into one coordinated workflow phase, e.g. \"Extract the " +
+          "total\" or \"Compose the report\" — give consecutive steps in the same phase the EXACT SAME stage label " +
+          "so the dashboard can group them. Omit for a single-stage task.",
+      },
+      requiredApp: {
+        type: "string",
+        enum: APPROVED_APP_IDS,
+        description:
+          "Which approved application must be focused before this step runs, if it matters (e.g. a TYPE_TEXT, " +
+          "SEND_SHORTCUT, or VISION_CLICK step that depends on a specific app being active). NEXUS will switch to " +
+          "it automatically if something else is focused — you do not need a separate ACTIVATE_APP step before " +
+          "every such step, only when the workflow is deliberately moving to a new application for the first time " +
+          "in a stage. Omit when any currently-active window is fine.",
       },
     },
     required: ["description", "requiresApproval"],
@@ -144,8 +173,17 @@ export const RESPOND_SCHEMA: AiResponseSchema = {
               "(names, numbers, project details) the user never gave you; write a generic placeholder instead and " +
               "list that choice here. Empty array only when the request left genuinely nothing to assume.",
           },
+          deliverables: {
+            type: "array",
+            items: { type: "string" },
+            description:
+              "The concrete artifacts/outcomes that will exist once this workflow finishes, e.g. " +
+              "\"project-update.txt saved to Desktop\" or \"Reports folder reorganized by file type\" — one entry " +
+              "per distinct deliverable. Empty array only for a task that produces no lasting artifact (e.g. a " +
+              "pure status check).",
+          },
         },
-        required: ["title", "objective", "steps", "requiredResources", "risks", "completionCriteria", "assumptions"],
+        required: ["title", "objective", "steps", "requiredResources", "risks", "completionCriteria", "assumptions", "deliverables"],
       },
     },
     required: ["intent", "reply"],
@@ -164,6 +202,10 @@ export interface StructuredPlanStep {
   alternativeActionKind: TaskStepActionKind | null;
   alternativeActionParameters: Record<string, string> | null;
   expectedOutcome: string | null;
+  /** Sprint 9: a short label grouping this step with others into one workflow stage, or null for an ungrouped/single-stage task. */
+  stage: string | null;
+  /** Sprint 9: the approved appId that must be focused before this step runs, or null when any active window is fine. */
+  requiredApp: string | null;
 }
 
 export interface StructuredPlan {
@@ -175,6 +217,8 @@ export interface StructuredPlan {
   completionCriteria: string;
   /** Sprint 8: things the AI assumed/filled in rather than being told — see buildStepItemSchema's doc above. */
   assumptions: string[];
+  /** Sprint 9: the concrete artifacts/outcomes this workflow is expected to produce. */
+  deliverables: string[];
 }
 
 export interface StructuredAiResponse {
@@ -235,6 +279,19 @@ function validateStepObject(step: unknown, fieldPrefix: string): StructuredPlanS
   const primary = readAction("actionKind", "actionParameters");
   const alternative = readAction("alternativeActionKind", "alternativeActionParameters");
 
+  let requiredApp: string | null = null;
+  if (s.requiredApp !== undefined && s.requiredApp !== null) {
+    if (typeof s.requiredApp !== "string") {
+      throw new AiInvalidResponseError(`AI response field "${fieldPrefix}.requiredApp" must be a string.`);
+    }
+    if (!APPROVED_APP_IDS.includes(s.requiredApp)) {
+      throw new AiInvalidResponseError(
+        `AI response field "${fieldPrefix}.requiredApp" must be one of ${APPROVED_APP_IDS.join(", ")}, got "${s.requiredApp}".`,
+      );
+    }
+    requiredApp = s.requiredApp;
+  }
+
   return {
     description: requireString(s.description, `${fieldPrefix}.description`),
     requiresApproval: typeof s.requiresApproval === "boolean" ? s.requiresApproval : false,
@@ -243,6 +300,8 @@ function validateStepObject(step: unknown, fieldPrefix: string): StructuredPlanS
     alternativeActionKind: alternative.kind,
     alternativeActionParameters: alternative.parameters,
     expectedOutcome: typeof s.expectedOutcome === "string" && s.expectedOutcome.trim() ? s.expectedOutcome : null,
+    stage: typeof s.stage === "string" && s.stage.trim() ? s.stage.trim() : null,
+    requiredApp,
   };
 }
 
@@ -279,11 +338,12 @@ function validatePlan(value: unknown): StructuredPlan {
     requiredResources: requireStringArray(obj.requiredResources, "plan.requiredResources"),
     risks: requireStringArray(obj.risks, "plan.risks"),
     completionCriteria: requireString(obj.completionCriteria, "plan.completionCriteria"),
-    // Tolerate an omitted/malformed `assumptions` as "none declared"
-    // rather than failing the whole plan over it — unlike the other
-    // plan fields, a missing assumptions list is a (recoverable)
-    // transparency gap, not a structurally invalid plan.
+    // Tolerate an omitted/malformed `assumptions`/`deliverables` as
+    // "none declared" rather than failing the whole plan over it —
+    // unlike the other plan fields, a missing transparency list is a
+    // recoverable gap, not a structurally invalid plan.
     assumptions: Array.isArray(obj.assumptions) ? obj.assumptions.filter((item): item is string => typeof item === "string") : [],
+    deliverables: Array.isArray(obj.deliverables) ? obj.deliverables.filter((item): item is string => typeof item === "string") : [],
   };
 }
 

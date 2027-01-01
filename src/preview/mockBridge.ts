@@ -514,6 +514,8 @@ function toTaskSummary(task: TaskDetail): Task {
     maxReplans: task.maxReplans,
     completionSummary: task.completionSummary,
     fullyVerified: task.fullyVerified,
+    deliverables: task.deliverables,
+    capturedDataKeys: task.capturedDataKeys,
     conversationId: task.conversationId,
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
@@ -760,6 +762,8 @@ function draftTaskFromInstruction(instruction: string): Omit<TaskDetail, "id" | 
     maxReplans: 2,
     completionSummary: null,
     fullyVerified: false,
+    deliverables: [],
+    capturedDataKeys: [],
     conversationId: null,
     stepCount: steps.length,
     pendingApprovalCount: steps.filter((s) => s.requiresApproval).length,
@@ -782,6 +786,10 @@ function draftTaskFromInstruction(instruction: string): Omit<TaskDetail, "id" | 
       alternativeActionParameters: null,
       isReplanned: false,
       observation: null,
+      // Sprint 9: this simulated single-app draft never spans multiple
+      // applications or stages, so these stay at their inert defaults.
+      stage: null,
+      requiredApp: null,
       createdAt: nowIso(),
       updatedAt: nowIso(),
     })),

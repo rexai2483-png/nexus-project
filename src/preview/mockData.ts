@@ -65,24 +65,31 @@ export function createSeedTasks(): TaskDetail[] {
       maxReplans: 2,
       completionSummary: null,
       fullyVerified: false,
+      deliverables: ["project-update.txt saved to Desktop"],
+      capturedDataKeys: [],
       conversationId: null,
       createdAt: minutesAgo(2),
       updatedAt: minutesAgo(2),
       stepCount: 4,
       pendingApprovalCount: 0,
       steps: [
-        step(1, "Launch Notepad.", false, "PENDING", { actionKind: "LAUNCH_APP", expectedOutcome: "Notepad is open and running." }),
+        step(1, "Launch Notepad.", false, "PENDING", { actionKind: "LAUNCH_APP", expectedOutcome: "Notepad is open and running.", stage: "Write the update", requiredApp: "notepad" }),
         step(2, "Type a short project update into the document.", false, "PENDING", {
           actionKind: "TYPE_TEXT",
           expectedOutcome: "The project update text appears in the document.",
+          stage: "Write the update",
+          requiredApp: "notepad",
         }),
         step(3, "Save the document as project-update.txt on the Desktop.", false, "PENDING", {
           actionKind: "SAVE_FILE_AS",
           expectedOutcome: "The window title shows project-update.txt.",
+          stage: "Save and verify",
+          requiredApp: "notepad",
         }),
         step(4, "Confirm that project-update.txt exists.", false, "PENDING", {
           actionKind: "VERIFY_SCREEN_CONTAINS",
           expectedOutcome: "project-update.txt is visible on screen.",
+          stage: "Save and verify",
         }),
       ],
       approvalRequests: [],
@@ -104,16 +111,18 @@ export function createSeedTasks(): TaskDetail[] {
       maxReplans: 2,
       completionSummary: null,
       fullyVerified: false,
+      deliverables: ["Downloads contains only Documents/Images/Archives subfolders, nothing loose at the top level"],
+      capturedDataKeys: [],
       conversationId: null,
       createdAt: hoursAgo(3),
       updatedAt: minutesAgo(6),
       stepCount: 4,
       pendingApprovalCount: 0,
       steps: [
-        step(1, "Scan Downloads and group files by extension.", false, "COMPLETED"),
-        step(2, "Create Documents, Images, and Archives subfolders.", false, "COMPLETED"),
-        step(3, "Move matching files into each subfolder.", false, "RUNNING"),
-        step(4, "Report a summary of what moved.", false, "PENDING"),
+        step(1, "Scan Downloads and group files by extension.", false, "COMPLETED", { actionKind: "LIST_DIRECTORY", stage: "Survey Downloads", requiredApp: "explorer" }),
+        step(2, "Create Documents, Images, and Archives subfolders.", false, "COMPLETED", { stage: "Create subfolders", requiredApp: "explorer" }),
+        step(3, "Move matching files into each subfolder.", false, "RUNNING", { actionKind: "MOVE_FILE", stage: "Organize files", requiredApp: "explorer" }),
+        step(4, "Report a summary of what moved.", false, "PENDING", { actionKind: "VERIFY_DIRECTORY_CONTAINS", stage: "Organize files" }),
       ],
       approvalRequests: [],
     },
@@ -134,15 +143,17 @@ export function createSeedTasks(): TaskDetail[] {
       maxReplans: 2,
       completionSummary: null,
       fullyVerified: false,
+      deliverables: ["Draft status email composed and visible, unsent"],
+      capturedDataKeys: [],
       conversationId: null,
       createdAt: hoursAgo(20),
       updatedAt: hoursAgo(20),
       stepCount: 3,
       pendingApprovalCount: 1,
       steps: [
-        step(1, "Summarize this week's completed tasks from Activity.", false, "PENDING"),
-        step(2, "Open the default mail client and start a new message.", false, "PENDING"),
-        step(3, "Type the drafted summary into the message body.", true, "PENDING"),
+        step(1, "Summarize this week's completed tasks from Activity.", false, "PENDING", { stage: "Draft the summary" }),
+        step(2, "Open the default mail client and start a new message.", false, "PENDING", { actionKind: "ACTIVATE_APP", stage: "Compose the email" }),
+        step(3, "Type the drafted summary into the message body.", true, "PENDING", { actionKind: "TYPE_TEXT", stage: "Compose the email" }),
       ],
       approvalRequests: [],
     },
@@ -164,6 +175,8 @@ export function createSeedTasks(): TaskDetail[] {
       completionSummary:
         "2 of 2 step(s) completed. NEXUS independently verified the requested outcome (a file or on-screen check actually passed).",
       fullyVerified: true,
+      deliverables: ["Reports/welcome.txt exists in the approved workspace"],
+      capturedDataKeys: [],
       conversationId: null,
       createdAt: daysAgo(1),
       updatedAt: hoursAgo(22),
@@ -193,6 +206,8 @@ export function createSeedTasks(): TaskDetail[] {
       completionSummary:
         "0 of 1 step(s) completed. 1 step(s) failed. The plan was automatically revised 1 time(s) during execution. NEXUS could not independently verify the requested outcome — do not treat this as confirmed.",
       fullyVerified: false,
+      deliverables: [],
+      capturedDataKeys: [],
       conversationId: null,
       createdAt: daysAgo(2),
       updatedAt: daysAgo(2),
@@ -230,6 +245,8 @@ export function createSeedTasks(): TaskDetail[] {
       maxReplans: 2,
       completionSummary: "Cancelled by the user after completing 0 of 1 step(s).",
       fullyVerified: false,
+      deliverables: [],
+      capturedDataKeys: [],
       conversationId: null,
       createdAt: daysAgo(3),
       updatedAt: daysAgo(3),
@@ -255,7 +272,14 @@ export function createSeedTasks(): TaskDetail[] {
     description: string,
     requiresApproval: boolean,
     status: TaskStepStatus,
-    overrides?: { actionKind?: string; expectedOutcome?: string; attemptCount?: number; lastError?: string },
+    overrides?: {
+      actionKind?: string;
+      expectedOutcome?: string;
+      attemptCount?: number;
+      lastError?: string;
+      stage?: string;
+      requiredApp?: string;
+    },
   ) {
     return {
       id: nextPreviewId("step"),
@@ -275,6 +299,9 @@ export function createSeedTasks(): TaskDetail[] {
       alternativeActionParameters: null,
       isReplanned: false,
       observation: null,
+      // Sprint 9 fields.
+      stage: overrides?.stage ?? null,
+      requiredApp: overrides?.requiredApp ?? null,
       createdAt: daysAgo(1),
       updatedAt: hoursAgo(1),
     };

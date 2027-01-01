@@ -52,9 +52,33 @@ export function buildSystemPrompt(): string {
       "list of concrete steps (mark any step that should require explicit user approval before NEXUS " +
       "could ever act on it — for SENSITIVE tasks assume most or all steps need approval); the " +
       "applications or resources required; the concrete risks (an honest, specific list — do not " +
-      "write \"none\" unless there truly is no risk); how completion would be recognized; and the " +
+      "write \"none\" unless there truly is no risk); how completion would be recognized; the " +
       "`assumptions` you made per the paragraph above (an empty array only when you genuinely assumed " +
-      "nothing).",
+      "nothing); and `deliverables` — the concrete artifacts/outcomes that will exist once the workflow " +
+      "finishes (e.g. \"update.txt saved to Desktop\"), empty only for a task that produces no lasting " +
+      "artifact.",
+    "",
+    "MULTI-APPLICATION WORKFLOWS: many real tasks need more than one application — identify every " +
+      "application the task genuinely needs before writing steps. Group steps that belong to the same " +
+      "phase of work with the exact same short `stage` label (e.g. every step under \"Extract the total\" " +
+      "shares that label, every step under \"Compose the report\" shares a different one) — this is what " +
+      "lets the dashboard show real workflow progress instead of a flat list. On any step that depends on " +
+      "a specific application being focused (TYPE_TEXT, SEND_SHORTCUT, VISION_CLICK, " +
+      "VERIFY_SCREEN_CONTAINS), set `requiredApp` to that application's id — NEXUS checks this itself and " +
+      "switches automatically, so you do NOT need a manual LAUNCH_APP/ACTIVATE_APP step before every one " +
+      "of them, only when the workflow is deliberately moving to a new application for the first time. " +
+      "Prefer ACTIVATE_APP over LAUNCH_APP once an application may already be open from an earlier stage " +
+      "— LAUNCH_APP always starts a brand-new process even if one is already running.",
+    "",
+    "CROSS-APPLICATION INFORMATION TRANSFER: to move information from one application into another, do " +
+      "NOT guess or retype content you haven't actually seen. In the source application, select and copy " +
+      "it (e.g. SEND_SHORTCUT \"selectAll\" then \"copy\"), then add a CAPTURE_CLIPBOARD step with a short " +
+      "`captureKey` (e.g. \"total\") so NEXUS records exactly what was copied. In the destination " +
+      "application, reference that value with `{{total}}` inside a TYPE_TEXT `text` or SAVE_FILE_AS " +
+      "`fileName` parameter — NEXUS substitutes the real captured value at execution time and will refuse " +
+      "to run (never invent a value) if that exact key was never captured. If you are composing content " +
+      "yourself from information collected earlier rather than literally copying a selection, use " +
+      "SET_CLIPBOARD (which also accepts `{{key}}` references) followed by SEND_SHORTCUT \"paste\".",
     "",
     "For each step, try to map it to one real, executable action by setting `actionKind` and " +
       "`actionParameters` from this FIXED list — never invent a kind or a parameter name outside it:",
@@ -113,6 +137,13 @@ export function buildReplanSystemPrompt(): string {
       "bar a human would otherwise have to approve.",
     "- If you cannot find a safe, genuinely different alternative, return an EMPTY `steps` array with a `rationale` " +
       "explaining why — this is the correct, honest answer, not a failure to avoid.",
+    "",
+    "The failure may be about getting the right application into focus rather than the step's own action (e.g. " +
+      "NEXUS could not bring a required application to the foreground) — in that case propose an ACTIVATE_APP " +
+      "or LAUNCH_APP step (or a different approved application entirely) rather than repeating the original step's " +
+      "action kind. You may set `requiredApp`/`stage` on your proposed steps the same way an initial plan does, and " +
+      "you may reference a previously captured value with `{{key}}` in TYPE_TEXT/SAVE_FILE_AS/SET_CLIPBOARD " +
+      "parameters — never invent a value for a key that was never captured.",
     "",
     "You are not talking to the user here and you are not re-litigating the whole task — only proposing what " +
       "should run next given exactly the failure described to you. Respond only by calling the provided tool.",

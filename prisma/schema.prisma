@@ -115,6 +115,20 @@ model Task {
   /// action was issued without contradiction. Meaningless while the task
   /// hasn't reached a terminal state yet.
   fullyVerified Boolean @default(false)
+  /// Sprint 9: the concrete artifacts/outcomes the AI planner expects
+  /// this workflow to produce (e.g. "update.txt saved to Desktop") —
+  /// JSON array of strings, shown on the dashboard alongside completion
+  /// status. Purely descriptive; never used to bypass verification.
+  deliverables Json?
+  /// Sprint 9 cross-application information transfer: values captured
+  /// from the clipboard by a CAPTURE_CLIPBOARD step, keyed by the step's
+  /// `captureKey`. JSON object of string -> string. Used server-side to
+  /// substitute `{{key}}` references in later steps
+  /// (shared/types/taskOrchestration.ts#substitutePlaceholders) — never
+  /// sent to the renderer as-is; only the key NAMES are exposed (see
+  /// Task.capturedDataKeys in shared/types/models.ts), since the values
+  /// may contain arbitrary content copied from another application.
+  capturedData Json?
   conversationId String?
   conversation   Conversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull)
   agentSessionId String?
@@ -184,6 +198,16 @@ model TaskStep {
   /// active window title) — not a screenshot, just enough to explain a
   /// decision on the dashboard.
   observation String?
+  /// Sprint 9: a short label grouping this step with others into one
+  /// coordinated workflow stage (e.g. "Extract the total"). Null for an
+  /// ungrouped/single-stage task. Purely descriptive — execution order
+  /// is still governed entirely by `order`, never by stage.
+  stage String?
+  /// Sprint 9: the approved appId that must be focused before this step
+  /// runs, or null when any active window is fine. Checked by the
+  /// orchestrator before executing the step's own action — see
+  /// taskOrchestratorService.ts#ensureRequiredAppActive.
+  requiredApp String?
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 

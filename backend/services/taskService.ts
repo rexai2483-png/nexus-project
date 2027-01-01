@@ -20,10 +20,22 @@ interface TaskRow {
   maxReplans: number;
   completionSummary: string | null;
   fullyVerified: boolean;
+  deliverables: unknown;
+  capturedData: unknown;
   conversationId: string | null;
   createdAt: Date;
   updatedAt: Date;
   _count: { steps: number; approvalRequests: number };
+}
+
+/** Narrows an arbitrary JSON value to a string->string record, dropping any non-string entry — defensive against a hand-edited database row rather than something this app itself would ever write. */
+function toStringRecord(value: unknown): Record<string, string> {
+  if (typeof value !== "object" || value === null) return {};
+  const result: Record<string, string> = {};
+  for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof v === "string") result[key] = v;
+  }
+  return result;
 }
 
 function toStringArray(value: unknown): string[] {
@@ -51,6 +63,11 @@ function toTaskDto(row: TaskRow): Task {
     maxReplans: row.maxReplans,
     completionSummary: row.completionSummary,
     fullyVerified: row.fullyVerified,
+    deliverables: toStringArray(row.deliverables),
+    // Only the key NAMES ever leave the server — see Task.capturedData's
+    // doc comment in prisma/schema.prisma and Task.capturedDataKeys's in
+    // shared/types/models.ts.
+    capturedDataKeys: Object.keys(toStringRecord(row.capturedData)),
     conversationId: row.conversationId,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
@@ -75,6 +92,8 @@ interface TaskStepRow {
   alternativeActionParameters: unknown;
   isReplanned: boolean;
   observation: string | null;
+  stage: string | null;
+  requiredApp: string | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -96,6 +115,8 @@ function toTaskStepDto(row: TaskStepRow): TaskStep {
     alternativeActionParameters: (row.alternativeActionParameters as Record<string, unknown> | null) ?? null,
     isReplanned: row.isReplanned,
     observation: row.observation,
+    stage: row.stage,
+    requiredApp: row.requiredApp,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };
@@ -199,6 +220,8 @@ function buildStepCreateInputs(
     alternativeActionParameters: step.alternativeActionParameters ?? undefined,
     expectedOutcome: step.expectedOutcome,
     isReplanned: options.isReplanned,
+    stage: step.stage,
+    requiredApp: step.requiredApp,
   }));
 }
 
@@ -231,6 +254,7 @@ export async function createTaskFromPlan(params: {
         requiredResources: plan.requiredResources,
         completionCriteria: plan.completionCriteria,
         assumptions: plan.assumptions,
+        deliverables: plan.deliverables,
         sensitive,
         status: "PENDING",
         conversationId,
@@ -363,4 +387,26 @@ export async function recordReplan(params: {
     return created;
   });
   return toTaskReplanDto(row);
+}
+
+/**
+ * Sprint 9 cross-application information transfer: merges one named
+ * value into a task's captured-data bag (e.g. after a CAPTURE_CLIPBOARD
+ * step). A read-modify-write inside a transaction — safe here because
+ * exactly one task-execution loop ever writes to a given task's rows at
+ * a time (see taskOrchestratorService.ts's `runningTaskIds` guard), so
+ * there is no concurrent writer to race against.
+ */
+export async function recordCapturedValue(taskId: string, key: string, value: string): Promise<void> {
+  await prisma.$transaction(async (tx) => {
+    const current = await tx.task.findUnique({ where: { id: taskId }, select: { capturedData: true } });
+    const next = { ...toStringRecord(current?.capturedData), [key]: value };
+    await tx.task.update({ where: { id: taskId }, data: { capturedData: next } });
+  });
+}
+
+/** Reads a task's full captured-data bag (actual values) — server-side only; see Task.capturedData's doc comment in prisma/schema.prisma for why this never reaches the renderer. The only callers are taskOrchestratorService.ts's placeholder substitution and its own tests. */
+export async function getCapturedData(taskId: string): Promise<Record<string, string>> {
+  const row = await prisma.task.findUnique({ where: { id: taskId }, select: { capturedData: true } });
+  return toStringRecord(row?.capturedData);
 }

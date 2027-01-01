@@ -17,6 +17,7 @@ export type AgentActionType =
   | "app.launch"
   | "app.isRunning"
   | "app.getActiveWindow"
+  | "app.activateWindow"
   | "screen.captureScreenshot"
   | "screen.captureActiveWindow"
   | "input.moveMouse"
@@ -24,10 +25,13 @@ export type AgentActionType =
   | "input.typeText"
   | "input.sendShortcut"
   | "input.scroll"
+  | "clipboard.readText"
+  | "clipboard.writeText"
   | "fs.listDirectory"
   | "fs.readFileMetadata"
   | "fs.createFolder"
-  | "fs.createFile";
+  | "fs.createFile"
+  | "fs.moveFile";
 
 /** LOW: safe, reversible. ELEVATED: changes device state. SENSITIVE: hard/impossible to undo, or touches other people/data. */
 export type AgentPermissionLevel = "LOW" | "ELEVATED" | "SENSITIVE";
@@ -84,6 +88,18 @@ export const AGENT_ACTION_CATALOG: Record<AgentActionType, AgentActionDefinition
     cancellable: false,
     timeoutMs: 5_000,
     params: [],
+  },
+  "app.activateWindow": {
+    type: "app.activateWindow",
+    label: "Activate window",
+    description:
+      "Brings an already-open window whose title matches a hint to the foreground — Sprint 9's multi-application " +
+      "context switch. Never launches a new process; see app.launch for that.",
+    permissionLevel: "LOW",
+    requiresApprovalByDefault: false,
+    cancellable: false,
+    timeoutMs: 5_000,
+    params: [{ name: "titleHint", type: "string", required: true, description: 'Substring to match against open window titles, e.g. "Notepad".' }],
   },
   "screen.captureScreenshot": {
     type: "screen.captureScreenshot",
@@ -172,6 +188,26 @@ export const AGENT_ACTION_CATALOG: Record<AgentActionType, AgentActionDefinition
       { name: "amount", type: "number", required: false, description: 'Number of scroll "steps" (default 3).' },
     ],
   },
+  "clipboard.readText": {
+    type: "clipboard.readText",
+    label: "Read clipboard",
+    description: "Reads the current text content of the system clipboard — the Sprint 9 mechanism for NEXUS to know exactly what was transferred between applications, never guessing it.",
+    permissionLevel: "LOW",
+    requiresApprovalByDefault: false,
+    cancellable: false,
+    timeoutMs: 5_000,
+    params: [],
+  },
+  "clipboard.writeText": {
+    type: "clipboard.writeText",
+    label: "Write clipboard",
+    description: "Replaces the system clipboard's text content — used to stage content NEXUS composed itself (e.g. from previously captured information) before pasting it into another application.",
+    permissionLevel: "LOW",
+    requiresApprovalByDefault: false,
+    cancellable: false,
+    timeoutMs: 5_000,
+    params: [{ name: "text", type: "string", required: true, description: "The exact text to place on the clipboard." }],
+  },
   "fs.listDirectory": {
     type: "fs.listDirectory",
     label: "List directory",
@@ -216,6 +252,23 @@ export const AGENT_ACTION_CATALOG: Record<AgentActionType, AgentActionDefinition
       { name: "overwrite", type: "boolean", required: false, description: "Must be true to replace an existing file (default false)." },
     ],
   },
+  "fs.moveFile": {
+    type: "fs.moveFile",
+    label: "Move/rename file",
+    description:
+      "Moves or renames a file inside the approved workspace — Sprint 9's file-organization primitive. Both paths " +
+      "are confined to the approved workspace root, the same sandbox fs.createFile already uses. Overwriting an " +
+      "existing file at the destination always requires approval.",
+    permissionLevel: "ELEVATED",
+    requiresApprovalByDefault: false,
+    cancellable: false,
+    timeoutMs: 5_000,
+    params: [
+      { name: "from", type: "string", required: true, description: "Source path relative to the approved workspace root." },
+      { name: "to", type: "string", required: true, description: "Destination path relative to the approved workspace root." },
+      { name: "overwrite", type: "boolean", required: false, description: "Must be true to replace an existing file at the destination (default false)." },
+    ],
+  },
 };
 
 /** Window titles that look like a communication app — typing into one always requires approval. */
@@ -257,7 +310,7 @@ export function requiresApprovalForInvocation(
   const definition = AGENT_ACTION_CATALOG[type];
   if (definition.requiresApprovalByDefault) return true;
 
-  if (type === "fs.createFile" && parameters.overwrite === true) {
+  if ((type === "fs.createFile" || type === "fs.moveFile") && parameters.overwrite === true) {
     return true;
   }
 

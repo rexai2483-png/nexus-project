@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { getActiveWindow } from "@nut-tree-fork/nut-js";
+import { getActiveWindow, getWindows } from "@nut-tree-fork/nut-js";
 import { APPROVED_APPLICATIONS, type ApprovedAppDefinition } from "../../shared/types/agentApprovedApps";
 import { registerAction } from "./registry";
 
@@ -69,4 +69,26 @@ registerAction("app.getActiveWindow", async () => {
     title,
     region: { left: region.left, top: region.top, width: region.width, height: region.height },
   };
+});
+
+/**
+ * Sprint 9's multi-application context switch: brings an already-open
+ * window to the foreground by a case-insensitive title substring match,
+ * never launching anything new (see `app.launch` for that). Returns
+ * `activated: false` rather than throwing when no window matches — "no
+ * such window is currently open" is a normal, expected outcome the
+ * orchestrator reacts to, not an execution error.
+ */
+registerAction("app.activateWindow", async (parameters) => {
+  const titleHint = parameters.titleHint as string;
+  const needle = titleHint.toLowerCase();
+  const windows = await getWindows();
+  for (const window of windows) {
+    const title = await window.title;
+    if (title.toLowerCase().includes(needle)) {
+      const activated = await window.focus();
+      return { activated, title };
+    }
+  }
+  return { activated: false, title: null };
 });
